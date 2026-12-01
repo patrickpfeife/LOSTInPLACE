@@ -147,7 +147,7 @@ def study_areas_io(mode, gdf=None, base_path=None):
     # the columns holding lists or dicts. gpkg can't store those, so they go into the json
     complex_cols = ["egms_query_bbox", "egms_union_bbox", "gnss_station_codes", "gnss_station_paths",
                      "wc_tile_urls", "gnss_station_codes_filtered", "gnss_station_paths_filtered",
-                     "gnss_velocities", "gnss_filter_params", "graph_file_list"]
+                     "gnss_velocities", "gnss_filter_params", "graph_file_list", "class_stats"]
 
     if mode == "write":
         # work on a copy so the uid column doesn't end up in the gdf of the caller
