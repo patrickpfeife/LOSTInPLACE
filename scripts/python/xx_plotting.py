@@ -11,8 +11,12 @@ import geopandas as gpd
 import pandas as pd
 import matplotlib
 import matplotlib.pyplot as plt
+import matplotlib.patheffects as pe
 
 from pathlib import Path
+from matplotlib.collections import LineCollection
+from matplotlib.colors import PowerNorm
+from matplotlib.cm import ScalarMappable
 from scipy.stats import norm
 from importlib.util import spec_from_file_location, module_from_spec
 from shapely.geometry import Polygon
@@ -528,6 +532,207 @@ def plot_calibration(queries, methods=None):
     ax.set_title("Calibration (diagonal = honest)", fontsize=10)
     ax.legend(frameon=False)
     fig.tight_layout()
+
+    return fig
+
+
+#============================================================#
+# Time series classes (s03)
+#============================================================#
+
+DENSITY_NORM = PowerNorm(gamma=0.5, vmin=0, vmax=1)   # spreads the low and middle densities over more colours
+COLOR_EXAMPLE = "#e34948"                              # the random example series drawn on top in red
+
+
+def plot_class_counts(counts, class_names):
+    """
+    One vertical bar per time series class (number of series), each labelled with its share of all series and
+    the absolute number.
+
+    Arguments:
+        counts -- array-like of int, number of series per class, in the order of class_names
+        class_names -- dict {class number: name}, in class order (e.g. s03.TS_CLASSES)
+
+    Returns:
+        fig -- matplotlib.figure.Figure, not saved here since s01.write_md_log saves the figures it gets
+    """
+    counts = np.asarray(counts)
+    shares = counts / max(counts.sum(), 1)
+
+    fig, ax = plt.subplots(figsize=(12, 5))
+    bars = ax.bar(range(len(counts)), counts, color=COLOR_REAL, width=0.7)
+    ax.bar_label(bars, labels=[f"{s:.2%}\n{c:,}" for s, c in zip(shares, counts)], fontsize=8, color=INK_SECONDARY)
+    ax.set_xticks(range(len(counts)), [f"{c}) {name}" for c, name in class_names.items()], rotation=30, ha="right")
+    ax.set_ylabel("series")
+    ax.margins(y=0.15)                                     # room for the two-line labels above the highest bar
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.set_title(f"Time series per class, {counts.sum():,} series in total", loc="left", fontsize=10)
+    fig.tight_layout()
+
+    return fig
+
+
+def plot_class_heatmap(shares, row_labels, class_names):
+    """
+    Regions x classes as a coloured table: the colour and the number of every cell are the share of the class
+    among the series of the region (every row sums to 100 %).
+
+    Arguments:
+        shares -- ndarray (n_regions, n_classes), share of every class per region
+        row_labels -- list of str, one label per region (e.g. "Crete · train · 1,234,567")
+        class_names -- dict {class number: name}, in class order (e.g. s03.TS_CLASSES)
+
+    Returns:
+        fig -- matplotlib.figure.Figure, not saved here since s01.write_md_log saves the figures it gets
+    """
+    n_rows, n_cols = shares.shape
+    fig, ax = plt.subplots(figsize=(12, 1.5 + 0.28 * n_rows))
+    im = ax.imshow(shares, cmap="Blues", vmin=0, vmax=1, aspect="auto")
+
+    # the share as text in every non-empty cell, white on the dark cells
+    for i in range(n_rows):
+        for j in range(n_cols):
+            if shares[i, j] > 0:
+                ax.text(j, i, f"{shares[i, j]:.1%}", ha="center", va="center", fontsize=6.5,
+                        color="white" if shares[i, j] > 0.5 else "black")
+
+    ax.xaxis.tick_top()
+    ax.set_xticks(range(n_cols), [f"{c}) {name}" for c, name in class_names.items()], rotation=30, ha="left")
+    ax.set_yticks(range(n_rows), row_labels, fontsize=7)
+    ax.tick_params(length=0)
+    fig.colorbar(im, ax=ax, fraction=0.02, pad=0.01, label="share of the region's series")
+    fig.tight_layout()
+
+    return fig
+
+
+def dates_to_decimal_years(dcols):
+    """
+    Turns date column names (YYYYMMDD) into decimal years, the same way as s03.compute_ts_features.
+
+    Arguments:
+        dcols -- list of str, date columns (YYYYMMDD)
+
+    Returns:
+        t -- ndarray (n_dates,), decimal years
+    """
+    days = (pd.to_datetime(dcols, format="%Y%m%d") - pd.Timestamp("2020-01-01")).days.to_numpy()
+    return 2020 + days / 365.25
+
+
+def plot_density_lines(ax, series, max_lines=800, n_bins=200, bin_days=12, rng=None):
+    """
+    Draws series with different dates as density-coloured lines. The density is counted over fixed time bins
+    (bin_days) x n_bins value bins from ALL points of all series, divided by the fullest value bin of each time bin
+    (1 = densest value at that time). A random selection of max_lines series is drawn as segments between
+    consecutive dates, each coloured by the mean density of its two end points (dense segments on top, sparse ones
+    almost transparent). The 5/25/50/75/95 % quantiles per time bin over all points are drawn in black.
+
+    Arguments:
+        ax -- matplotlib Axes
+        series -- list of (t, x) pairs, t the dates in decimal years and x the values (mm), both 1D of equal length
+        max_lines -- int, at most this many series drawn as lines (density and quantiles use all of them)
+        n_bins -- int, value bins of the density
+        bin_days -- int, width of the time bins in days
+        rng -- numpy Generator or None (seed 0)
+
+    Returns:
+        None -- draws into ax
+    """
+    rng = rng or np.random.default_rng(0)
+    t_all = np.concatenate([t for t, _ in series])
+    x_all = np.concatenate([x for _, x in series])
+
+    # 1) bin index of every point in time and value; the full value range, nothing clipped. The time bins start
+    #    half a bin before the first date, so dates on the 6/12-day acquisition grid sit in the bin centres and not
+    #    on the edges (else rounding leaves some bins empty and others doubled)
+    w = bin_days / 365.25
+    t0, lo, hi = t_all.min() - w / 2, x_all.min(), x_all.max() + 1e-9
+    n_t = int((t_all.max() - t0) / w) + 1
+    def t_bin(t): return ((t - t0) / w).astype(int)
+    def v_bin(x): return np.clip(((x - lo) / (hi - lo) * n_bins).astype(int), 0, n_bins - 1)
+
+    # 2) density per time bin, relative to the fullest value bin of that time bin
+    counts = np.bincount(t_bin(t_all) * n_bins + v_bin(x_all), minlength=n_t * n_bins).reshape(n_t, n_bins)
+    dens = counts / np.maximum(counts.max(axis=1, keepdims=True), 1)
+
+    # 3) segments of the selected series with the mean density of their two end points, sparse ones drawn first
+    segs, d_seg = [], []
+    for i in rng.choice(len(series), min(max_lines, len(series)), replace=False):
+        t, x = series[i]
+        d = dens[t_bin(t), v_bin(x)]
+        pts = np.column_stack([t, x])
+        segs.append(np.stack([pts[:-1], pts[1:]], axis=1))                 # (n_dates - 1, 2, 2)
+        d_seg.append((d[:-1] + d[1:]) / 2)
+    segs, d_seg = np.concatenate(segs), np.concatenate(d_seg)
+    order = np.argsort(d_seg)
+    level = np.asarray(DENSITY_NORM(d_seg[order]))
+    rgba = plt.get_cmap("viridis")(level)
+    rgba[:, 3] = 0.05 + 0.95 * level                                        # transparency growing with the density
+    ax.add_collection(LineCollection(segs[order], colors=rgba, linewidths=0.3))
+
+    # 4) quantiles per time bin over all points (empty time bins stay gaps)
+    tb = t_bin(t_all)
+    groups = np.split(x_all[np.argsort(tb, kind="stable")], np.cumsum(np.bincount(tb, minlength=n_t))[:-1])
+    q = np.array([np.percentile(g, [5, 25, 50, 75, 95]) if len(g) else [np.nan] * 5 for g in groups])
+    centers = t0 + (np.arange(n_t) + 0.5) * w
+    ax.plot(centers, q[:, 2], color="black", lw=0.9, label="median")
+    for k, ls, label in ((1, "--", "25-75 %"), (3, "--", None), (0, ":", "5-95 %"), (4, ":", None)):
+        ax.plot(centers, q[:, k], color="black", lw=0.7, ls=ls, label=label)
+    ax.autoscale()
+
+
+def plot_class_series(samples, class_names, seasonal=(3, 4, 8), n_examples=3, max_lines=800, seed=0):
+    """
+    One panel per time series class with the sampled series as density-coloured lines (plot_density_lines),
+    plus n_examples random series in red. The series of the seasonal classes are shown minus their own fitted
+    line, so the oscillation is visible regardless of the trend.
+
+    Arguments:
+        samples -- dict {class: [(dcols, ndarray (n_series, n_dates)), ...]}, one block per burst (from s03)
+        class_names -- dict {class number: name}, in class order (e.g. s03.TS_CLASSES)
+        seasonal -- tuple of int, classes shown detrended
+        n_examples -- int, random series per class drawn in red
+        max_lines -- int, at most this many series per class drawn as lines
+        seed -- int, seed of the random selections
+
+    Returns:
+        fig -- matplotlib.figure.Figure, not saved here since s01.write_md_log saves the figures it gets
+    """
+    rng = np.random.default_rng(seed)
+    n_rows = math.ceil(len(class_names) / 2)
+    fig, axs = plt.subplots(n_rows, 2, figsize=(14, 3.2 * n_rows), sharex=True)
+    first = True
+
+    for ax, c in zip(axs.flat, class_names):
+        # every block shares the dates of its burst: one decimal-year axis per block, then one (t, x) per series
+        series = []
+        for dcols, X in samples.get(c, []):
+            t = dates_to_decimal_years(dcols)
+            if c in seasonal:
+                slope, offset = np.polyfit(t, X.T, 1)
+                X = X - (slope[:, None] * t + offset[:, None])
+            series += [(t, x) for x in X]
+
+        detrended = " · linear trend removed" if c in seasonal else ""
+        ax.set_title(f"{c}) {class_names[c]} · {len(series):,} sampled series{detrended}", loc="left", fontsize=9)
+        if len(series) < 2:
+            ax.text(0.5, 0.5, "empty", ha="center", va="center", transform=ax.transAxes)
+            continue
+
+        plot_density_lines(ax, series, max_lines=max_lines, rng=rng)
+        # on top: random series of the class as thin red lines with a white outline (same form as the panel)
+        for i in rng.choice(len(series), min(n_examples, len(series)), replace=False):
+            ax.plot(*series[i], color=COLOR_EXAMPLE, lw=0.7, path_effects=[pe.withStroke(linewidth=1.8, foreground="white")])
+        ax.set_ylabel("mm")
+        if first:
+            ax.legend(loc="upper left", fontsize=7)
+            first = False
+
+    for ax in axs.flat[len(class_names):]:                                  # unused panels (odd number of classes)
+        ax.set_visible(False)
+    fig.colorbar(ScalarMappable(norm=DENSITY_NORM, cmap="viridis"), ax=axs, shrink=0.4,
+                 label="density (1 = densest value at that time)")
 
     return fig
 
