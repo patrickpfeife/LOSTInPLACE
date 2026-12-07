@@ -1,5 +1,14 @@
 #######################################
 # s03_classify_time_series
+#
+# Rule-based classification of every EGMS L2b time series into one of the 12 classes of TS_CLASSES. For each
+# burst all series are fitted with a line and with a line + annual sine; from the fits come the features (|velocity|,
+# seasonal amplitude and share, rmse / R² of the line, signal-to-noise, step at the burst's event date). The rules
+# in main are checked in priority order and a series gets the class of the first rule it fulfils.
+#
+# Writes: the Int8 column "ts_class" into every *_PREPROCESSED.csv (all points, ring included), the core class
+# counts per region as "class_stats" in the region table, and a markdown report with figures (s01.write_md_log).
+# Used later for class-balanced sampling (s04 pre-training), class weights and the per-class evaluation.
 
 ##############################################################################
 #============================================================================#
@@ -13,8 +22,6 @@ import s02_preprocessing as s02
 import xx_plotting as xx
 import numpy as np
 import polars as pl
-import json
-import re
 import shapely
 
 from pathlib import Path
@@ -26,6 +33,8 @@ from collections import defaultdict
 # 1.1) Constants
 ################################################
 
+# class number: name; the order of the rules in main decides which class wins if several fit, the numbers are
+# only labels (written as Int8 into the csvs, class_stats[c - 1] = core series of class c)
 TS_CLASSES = {
     1: "persistent step",
     2: "winter-gap step",
@@ -33,11 +42,14 @@ TS_CLASSES = {
     4: "seasonal + trend small",
     5: "linear large",
     6: "linear small",
-    7: "linear_no_trend",
+    7: "linear no-trend",
     8: "seasonal without trend",
-    9: "non-linear other",
-    10: "noisy",
+    9: "non-linear no-trend",
+    10: "non-linear small trend",
+    11: "non-linear large trend",
+    12: "noisy"
 }
+# months in which missing acquisitions count towards a winter gap (snow cover)
 WINTER_MONTHS = (11, 12, 1, 2, 3, 4)
 
 ##############################################################################
@@ -68,11 +80,13 @@ def compute_ts_features(df, thresh_dict, dcols):
     Every series is fitted (least squares) with a line and with a line + annual sine; the noise is estimated
     from the date-to-date changes of the residuals. The burst is checked for a winter gap and, if it has none,
     for an event date (the date where most series have a strong step, e.g. an earthquake); the step of every
-    series at that date and the share of it that stays are measured.
+    series at that date and the share of it that stays are measured. The share compares the level W ... 3W dates
+    after the event with the level 3W ... W dates before it, skipping the W dates next to the event on both sides,
+    so a short spike that ends (or starts) at the event date does not count as a lasting step.
 
     Arguments:
         df -- polars DataFrame of one burst, with "pid" and the date columns
-        thresh_dict -- dict, thresholds from argparse; uses window, gap_days, step_z, step_event_share
+        thresh_dict -- dict, thresholds from argparse; uses window (W), gap_days, step_z, step_event_share
         dcols -- list of str, the date columns (YYYYMMDD) in the order of the csv (chronological)
 
     Returns:
@@ -83,7 +97,7 @@ def compute_ts_features(df, thresh_dict, dcols):
     """
     W = thresh_dict["window"]
 
-
+    # 1) values (n series x T dates, mm) and the dates as decimal years, so the velocity comes out in mm/yr
     X = df.select(dcols).to_numpy()
     dates = [date(int(c[:4]), int(c[4:6]), int(c[6:])) for c in dcols]
     t = 2020 + np.array([(d - date(2020, 1, 1)).days for d in dates]) / 365.25    # decimal years
@@ -119,10 +133,14 @@ def compute_ts_features(df, thresh_dict, dcols):
             je = counts.argmax()
             event_k = K[je]
             step_z, step_mm = z[:, je], np.abs(dz[:, je])
-            # persistence: level of values W ... 3W after the event relative to the level before, as share of the step
-            before = resid[:, event_k - W:event_k].mean(axis=1)
+            # persistence: level W ... 3W dates after the event minus the level 3W ... W dates before it, as share
+            # of the step; the W dates next to the event are skipped on both sides, so a short spike that ends (or
+            # starts) at the event date has the same level before and after (share ~0) and is not a lasting step.
+            # max(..., 0): a negative start would count from the end of the array; an empty window (event_k == W)
+            # gives NaN, which fails the persist_ratio test, so no step
+            early = resid[:, max(event_k - 3 * W, 0):event_k - W].mean(axis=1)
             late = resid[:, event_k + W:event_k + 3 * W].mean(axis=1)
-            persist = (late - before) / dz[:, je]
+            persist = (late - early) / dz[:, je]
 
     features = {
         "pid": df["pid"].to_numpy(),
@@ -134,7 +152,7 @@ def compute_ts_features(df, thresh_dict, dcols):
         "lin_r2": 1 - resid_lin.var(axis=1) / X.var(axis=1),              # R² of the linear fit
         "step_z": step_z,                                                 # step at the event date / typical level difference
         "step_mm": step_mm,                                               # step size at the event date (mm)
-        "persist": persist,                                               # share of that step that stays
+        "persist": persist,                                               # share of that step that stays (level W...3W after vs 3W...W before)
         "event_k": np.full(n, event_k),                                   # event date index of the burst (-1 = none)
         "winter_gap": np.full(n, winter_gap),                             # the burst has a winter gap
     }
@@ -143,7 +161,8 @@ def compute_ts_features(df, thresh_dict, dcols):
 def persistent_step(tsf, thresh_dict):
     """
     Class 1, persistent step: at the event date of the burst a step of >= event_step_z (relative to the typical
-    level difference of the series) and >= min_step_mm (mm), of which at least persist_ratio stays.
+    level difference of the series) and >= min_step_mm (mm), of which at least persist_ratio stays (level W ... 3W
+    dates after the event vs. 3W ... W dates before it, see compute_ts_features).
     Always False for bursts without an event date or with a winter gap.
 
     Arguments:
@@ -279,11 +298,11 @@ def seasonal_no_trend(tsf, thresh_dict):
     """
     return is_seasonal(tsf, thresh_dict) & (tsf["abs_v"] < thresh_dict["small_trend"])
 
-# 9) non-linear other: no function, it is the default of np.select (everything no mask caught)
-
 def noise(tsf, thresh_dict):
     """
-    Class 10, noisy: signal-to-noise ratio (std of the line + sine fit / noise) < noise_snr.
+    Class 12, noisy: signal-to-noise ratio (std of the line + sine fit / noise) < noise_snr. Checked before the
+    three non-linear classes, so these only get series with a clear signal. A fast series (|v| >= large_trend)
+    is practically never noisy: 5 mm/yr over 5 years moves it by ~25 mm, far above the typical noise.
 
     Arguments:
         tsf -- dict, features from compute_ts_features
@@ -294,13 +313,61 @@ def noise(tsf, thresh_dict):
     """
     return tsf["snr"] < thresh_dict["noise_snr"]
 
+# Classes 9 ... 11, non-linear: the series no earlier rule caught (not a step, not seasonal, not linear, not noisy),
+# split by |velocity| like the seasonal and linear classes. Mostly a line plus irregular, correlated scatter.
+# The three masks together cover every |velocity|, so they are the last rules and the default of np.select is
+# only reached for series without a velocity (NaN).
+
+def non_linear_no_trend(tsf, thresh_dict):
+    """
+    Class 9, non-linear without trend: |velocity| < small_trend (mm/yr), for the series no earlier rule caught.
+
+    Arguments:
+        tsf -- dict, features from compute_ts_features
+        thresh_dict -- dict, thresholds from argparse; uses small_trend
+
+    Returns:
+        ndarray of bool (n_series,), True = the series fulfils the criterion
+    """
+    
+    return tsf["abs_v"] < thresh_dict["small_trend"]
+
+def non_linear_small_trend(tsf, thresh_dict):
+    """
+    Class 10, non-linear + small trend: small_trend <= |velocity| < large_trend (mm/yr), for the series no
+    earlier rule caught.
+
+    Arguments:
+        tsf -- dict, features from compute_ts_features
+        thresh_dict -- dict, thresholds from argparse; uses small_trend, large_trend
+
+    Returns:
+        ndarray of bool (n_series,), True = the series fulfils the criterion
+    """
+   
+    return (tsf["abs_v"] >= thresh_dict["small_trend"]) & (tsf["abs_v"] < thresh_dict["large_trend"])
+
+def non_linear_large_trend(tsf, thresh_dict):
+    """
+    Class 11, non-linear + large trend: |velocity| >= large_trend (mm/yr), for the series no earlier rule caught.
+
+    Arguments:
+        tsf -- dict, features from compute_ts_features
+        thresh_dict -- dict, thresholds from argparse; uses large_trend
+
+    Returns:
+        ndarray of bool (n_series,), True = the series fulfils the criterion
+    """
+
+    return tsf["abs_v"] >= thresh_dict["large_trend"]
 
 def classify_burst(csv_path, thresh_dict, geom, rules, classes, n):
     """
     Classifies all time series of one preprocessed burst csv, writes the class into the csv, and counts and
     samples the classes of the series inside the region's core.
 
-    A series gets the class of the first mask in rules it fulfils (np.select), 9 (non-linear other) if none.
+    A series gets the class of the first mask in rules it fulfils (np.select); the default 9 is only reached by
+    series no mask catches, which with the three non-linear rules at the end are only series without a velocity.
     The csv is overwritten with the extra Int8 column "ts_class" for all its points (ring included); the
     counts and the sample only use the points inside geom.
 
@@ -313,7 +380,7 @@ def classify_burst(csv_path, thresh_dict, geom, rules, classes, n):
         n -- int, maximum number of sampled series per class
 
     Returns:
-        counts -- ndarray (10,), number of core series per class 1 ... 10
+        counts -- ndarray (len(TS_CLASSES),), number of core series per class 1 ... 12
         out -- dict {class: (dcols, ndarray (<= n, n_dates))}, the randomly sampled core series of every class
                that occurs in the core, together with the date columns of the burst
     """
@@ -330,7 +397,7 @@ def classify_burst(csv_path, thresh_dict, geom, rules, classes, n):
     tsf, _, _ = compute_ts_features(df, thresh_dict, dcols)
     # generated the boolean masks for every function/criterion that is applied
     masks = [f(tsf, thresh_dict) for _, f in rules]
-    # applying the boolean masks and assigning values (default is non-linear/other class)
+    # applying the boolean masks: per series the class of the first True mask (default only without a velocity)
     labels = np.select(masks, classes, default=9)
     # create new column to save the class information
     df = df.with_columns(pl.Series("ts_class", labels, dtype=pl.Int8))
@@ -345,8 +412,8 @@ def classify_burst(csv_path, thresh_dict, geom, rules, classes, n):
     # extract the labels of those points that are in the core area
     core_ts = df.filter(pl.Series(in_core))
     core_labels = core_ts["ts_class"]
-    # returns an array with the class counts of always length 10
-    counts = np.bincount(core_labels.to_numpy(), minlength=11)[1:]   
+    # class counts 1 ... 12 (bincount starts at 0, so [1:]); must always have length len(TS_CLASSES)
+    counts = np.bincount(core_labels.to_numpy(), minlength=len(TS_CLASSES) + 1)[1:]
 
     ###################################
     # 3) Sampling time series for the density plotting
@@ -357,7 +424,7 @@ def classify_burst(csv_path, thresh_dict, geom, rules, classes, n):
     for (c,), g in sampled.partition_by("ts_class", as_dict=True).items():
         out[c] = (dcols, g.select(dcols).to_numpy())   # values shape: (n_rows, n_dates)
 
-    # counts: an array of always length 10. contains ts type count per class (10 classes)
+    # counts: an array of length len(TS_CLASSES), core series per class
     # out: a dictionary with classes as keys, and tuples as values. tuples contain the time series data
     return counts, out
 
@@ -367,7 +434,7 @@ def classification_summary_md(study_areas_gdf, samples, n):
     region, and the sampled series of every class.
 
     Arguments:
-        study_areas_gdf -- geopandas.GeoDataFrame, the region table with "class_stats" (10 counts per region)
+        study_areas_gdf -- geopandas.GeoDataFrame, the region table with "class_stats" (len(TS_CLASSES) counts per region)
         samples -- list of dicts, one per region: {class: [(dcols, ndarray (n_series, n_dates)), ...]}
         n -- int, maximum sampled series per class and burst (only for the text)
 
@@ -378,7 +445,7 @@ def classification_summary_md(study_areas_gdf, samples, n):
     set_names = {0: "train", 1: "dev", 2: "cal", 3: "val"}
     figures = {}
 
-    # class counts per region as one array (n_regions, 10); regions without core series are left out
+    # class counts per region as one array (n_regions, n_classes); regions without core series are left out
     counts = np.array(study_areas_gdf["class_stats"].tolist())
     keep = counts.sum(axis=1) > 0
     gdf, counts = study_areas_gdf[keep], counts[keep]
@@ -433,7 +500,7 @@ def classify_per_region(row, thresh_dict, rules, classes, n):
         thresh_dict, rules, classes, n -- passed on to classify_burst
 
     Returns:
-        region_counts -- list of 10 int, core series per class 1 ... 10 over all bursts of the region
+        region_counts -- list of len(TS_CLASSES) int, core series per class 1 ... 12 over all bursts of the region
         merged_samples -- defaultdict {class: [(dcols, ndarray), ...]}, one tuple per burst in which the class
                           occurs in the core
     """
@@ -441,11 +508,11 @@ def classify_per_region(row, thresh_dict, rules, classes, n):
     region_csvs = [s02.preprocessed_path(c) for c in s02.burst_csvs_for_region(row["region_path"])]
     geom = row["geometry"]
 
-    region_counts = np.zeros(10, dtype=int)
+    region_counts = np.zeros(len(TS_CLASSES), dtype=int)
     merged_samples = defaultdict(list)
 
     for csv in region_csvs:
-         # returns the counts: array of counts per class so always length 10 ([23, 54, 75...])
+         # returns the counts: array of counts per class, length len(TS_CLASSES) ([23, 54, 75...])
          # the samples: dictionary with classes as keys; tuples as values (tuples contain the time series):
          # {1: (dcols, 2darray of ts values), 2: (....)}
          counts, samples = classify_burst(csv, thresh_dict, geom, rules, classes, n)
@@ -479,7 +546,9 @@ def main(thresh_dict, n):
         n -- int, maximum number of sampled series per class and burst
     """
 
-    # define the rules for the classification
+    # the rules in priority order: a series gets the class of the first rule it fulfils. Steps first (they would
+    # otherwise look non-linear or noisy), then the winter-gap bursts (steps can hide in the gap), the seasonal and
+    # linear shapes, the noisy series, and last the non-linear rest split by |velocity|
     rules = [(1, persistent_step),
          (2, winter_gap_step),
          (8, seasonal_no_trend),
@@ -488,7 +557,10 @@ def main(thresh_dict, n):
          (7, linear_no_trend),
          (6, linear_small_trend),
          (5, linear_large_trend),
-         (10, noise)]
+         (12, noise),
+         (9, non_linear_no_trend),
+         (10, non_linear_small_trend),
+         (11, non_linear_large_trend)]
 
     # creates a list of the class numbers
     classes = [c for c, _ in rules]
@@ -517,7 +589,7 @@ if __name__ == "__main__":
     # trend: |velocity| (mm/yr) of the line + annual sine fit
     parser.add_argument("--small-trend", dest="small_trend", type=float, default=2.0,
                         help="mm/yr, |velocity| below this = no trend")
-    parser.add_argument("--large-trend", dest="large_trend", type=float, default=10.0,
+    parser.add_argument("--large-trend", dest="large_trend", type=float, default=5.0,
                         help="mm/yr, |velocity| from this on = large trend")
 
     # seasonal: the annual sine is large enough and explains enough of the detrended variation
@@ -550,10 +622,11 @@ if __name__ == "__main__":
     parser.add_argument("--min-step-mm", dest="min_step_mm", type=float, default=10.0,
                         help="mm, smallest step (level difference at the event date) that counts")
     parser.add_argument("--persist-ratio", dest="persist_ratio", type=float, default=0.5,
-                        help="the level 5-15 values after the step keeps at least this share of the step")
+                        help="the level W-3W values after the step, relative to the level 3W-W values before it, "
+                             "keeps at least this share of the step")
 
     # winter gap
-    parser.add_argument("--gap-days", dest="gap_days", type=int, default=30,
+    parser.add_argument("--gap-days", dest="gap_days", type=int, default=90,
                         help="this many days or more without data between November and April = winter gap")
 
     ###################################################
