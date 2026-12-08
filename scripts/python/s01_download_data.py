@@ -1,5 +1,10 @@
 #######################################
 # s01_download_data
+#
+# Downloads the data of the handpicked regions (assets/real_subsidence_polygonbased.gpkg): EGMS L2b bursts (both orbit
+# directions, clipped to core + CLIP_BUFFER_M), GNSS time series of the val regions and ESA WorldCover tiles, and
+# writes the region table (study_areas_io). The randomly sampled background regions were removed on 2026-12-08:
+# the handpicked cores already contain plenty of stable ground.
 
 ##############################################################################
 #============================================================================#
@@ -33,7 +38,7 @@ from shapely.ops import transform
 ################################################
 
 # Buffer (metres) around each region's core that is downloaded and kept when the bursts are clipped.
-# s05 only uses the core for now, the ring is a reserve so later steps can use more without a new download.
+# s04 only uses the core for now, the ring is a reserve so later steps can use more without a new download.
 CLIP_BUFFER_M = 5000
 # Parameter logs of all steps, kept with the repo (gitignored) instead of the data tree
 PARAM_LOG_DIR = Path(__file__).parent / "../../assets/param_logs"
@@ -567,51 +572,6 @@ def query_egms(row, headers, api_endpoint = "https://egms.land.copernicus.eu/ins
     return result, links
 
 
-def sample_random_points(polygon, n_points, min_dist, max_attempts, crs=None):
-    """
-    Samples n_points random points inside a polygon via rejection sampling, so accepted points stay at least min_dist apart.
-
-    Arguments:
-        polygon -- shapely geometry, area to sample within (already buffered/clipped, e.g. coverage minus real_subsidence buffers)
-        n_points -- int, target number of points to return
-        min_dist -- float, minimum distance required between any two sampled points, in the units of crs
-        max_attempts -- int, upper bound on the number of sampling attempts
-        crs -- CRS to assign to the returned GeoDataFrame, since polygon itself carries no CRS
-
-    Returns:
-        points -- geopandas.GeoDataFrame, one row per accepted point, with a geometry column
-    """
-
-    # fixed seed, so the same points are sampled on every run
-    random_generator = np.random.default_rng(6576)
-
-    # counters for the loop below
-    attempts = 0
-    n = 0
-    # the area that is still allowed for sampling, it shrinks with every new point
-    poly = gpd.GeoDataFrame(geometry=[polygon])
-    # the first point can be anywhere in the polygon
-    points = gpd.GeoSeries([polygon]).sample_points(1, rng=random_generator)
-
-    while attempts < max_attempts-1 and n < n_points-1:
-        # buffer all points sampled so far and remove that area from the allowed area
-        # this way the next point keeps the minimum distance to all of them
-        too_close_area = points.buffer(min_dist).union_all()
-        poly.geometry = poly.difference(too_close_area)
-        # sample the next point from what is left and add it to the others
-        new_point = poly.sample_points(1, rng=random_generator)
-        points = pd.concat([points, new_point], ignore_index=True)
-
-        attempts += 1
-        n += 1
-
-    # sample_points returns a MultiPoint per row, even if it only holds a single point
-    # explode turns them into plain Points, the later steps need their x and y
-    points = points.explode(ignore_index=True)
-
-    return gpd.GeoDataFrame(geometry=points, crs=crs)
-
-
 def unzip(data_dir):
     """
     Extracts every zip found under a directory (recursively) into its own folder, then deletes the zip.
@@ -819,8 +779,6 @@ def download_summary_md(study_areas_gdf):
         body -- str, markdown
     """
     set_names = {0: "train", 1: "dev", 2: "cal", 3: "val"}
-    # random regions are named after their set with a running number, all others are handpicked
-    random = study_areas_gdf["location"].str.match(r"^(train|dev|cal)_\d+$")
     # the raw (clipped) burst csvs of every region, the s02 outputs next to them are not counted
     raw = [[c for c in Path(p).glob("*/*.csv") if "_PREPROCESSED" not in c.name] for p in study_areas_gdf["region_path"]]
     n_bursts = [len(r) for r in raw]
@@ -830,8 +788,7 @@ def download_summary_md(study_areas_gdf):
     per_set = []
     for s, name in set_names.items():
         m = (study_areas_gdf["set"] == s).to_numpy()
-        per_set.append({"set": name, "regions": int(m.sum()), "handpicked": int((m & ~random.to_numpy()).sum()),
-                        "random": int((m & random.to_numpy()).sum()), "burst csvs": int(np.array(n_bursts)[m].sum()),
+        per_set.append({"set": name, "regions": int(m.sum()), "burst csvs": int(np.array(n_bursts)[m].sum()),
                         "tracks (direction x track)": int(np.array(n_tracks)[m].sum()),
                         "WorldCover tiles": int(sum(len(u) for u in study_areas_gdf.loc[m, "wc_tile_urls"]))})
 
@@ -855,37 +812,25 @@ def download_summary_md(study_areas_gdf):
 ##############################################################################
 
 
-def download_egms(real_sub_path, token_path, egms_coverage, n_rnd, mindist_rnd, maxit_rnd, egms_rand_extension, real_sub_buffer_value = 400000):
+def download_egms(real_sub_path, token_path):
     """
-    Downloads EGMS L2b data for the real subsidence regions and for extra randomly sampled regions, for both orbit directions.
-    Every region is a core polygon (geometry, EPSG:3035) plus clip_buffer_m = CLIP_BUFFER_M; EGMS is queried with
-    core + buffer. The random regions are squares around random points, sampled outside a zone around the
-    real subsidence regions so that no query areas overlap. Files that could not be downloaded are listed
+    Downloads EGMS L2b data for the handpicked regions, for both orbit directions, unzips the files and clips every
+    burst csv in place to its region's query area. Every region is a core polygon (geometry, EPSG:3035) plus
+    clip_buffer_m = CLIP_BUFFER_M; EGMS is queried with core + buffer. Files that could not be downloaded are listed
     in assets/failed_egms_downloads.csv.
 
     Arguments:
         real_sub_path -- path (str or Path) to the real_subsidence_polygonbased.gpkg file (any CRS,
             converted to EPSG:3035; one single-part core polygon per region, columns location and set)
         token_path -- path (str or Path) to the EGMS API service-account key file
-        egms_coverage -- path (str or Path) to the geojson of the EGMS coverage area
-        n_rnd -- int, number of random regions to sample across the EGMS coverage area
-        mindist_rnd -- float, minimum distance (metres) between the random region centres
-        maxit_rnd -- int, upper bound on sampling attempts for the random points
-        egms_rand_extension -- float, half side length (metres) of the square core of a random region
-        real_sub_buffer_value -- float, minimum gap (metres) between the query areas of the real
-            subsidence regions and those of the random regions
 
     Returns:
-        study_areas_gdf -- geopandas.GeoDataFrame, the real subsidence regions plus the random regions
-            (EPSG:3035), with clip_buffer_m, egms_query_bbox and region_path set
+        study_areas_gdf -- geopandas.GeoDataFrame, the region table (EPSG:3035), with clip_buffer_m,
+            egms_query_bbox and region_path set (also saved to disk)
     """
 
-    ################################################
-    #=== Section 1: The Real Subsidence Regions ===#
-    ################################################
-
-    # The handpicked real subsidence regions. Some go into training, some into validation
-    # (set column of the gpkg: 0 = train, 1 = dev, 2 = cal, 3 = val)
+    # The handpicked regions, each assigned to one set by the gpkg's set column
+    # (0 = train, 1 = dev, 2 = cal, 3 = val), which also decides the folder data/<set>/<location>
     real_subsidence = gpd.read_file(real_sub_path).to_crs("EPSG:3035")
     # stored per region, the later steps use it to tell the core from the buffer ring
     real_subsidence["clip_buffer_m"] = CLIP_BUFFER_M
@@ -902,44 +847,6 @@ def download_egms(real_sub_path, token_path, egms_coverage, n_rnd, mindist_rnd, 
     real_subsidence["region_path"] = real_subsidence.apply(pull_egms, axis = 1, token_path=token_path, orbit = "ascending", failed_downloads=failed_downloads, t2proj=t2proj)
     real_subsidence["region_path"] = real_subsidence.apply(pull_egms, axis = 1, token_path=token_path, orbit = "descending", failed_downloads=failed_downloads, t2proj=t2proj)
 
-    ################################################
-    #======== Section 2: The Random Regions ========#
-    ################################################
-
-    # Random regions across Europe enrich the dataset with ordinary (mostly stable) ground.
-    # The EGMS coverage area constrains the sampling
-    coverage_egms = gpd.read_file(egms_coverage).to_crs("EPSG:3035").union_all()
-    # No random centre within this zone around the real subsidence cores, so real_sub_buffer_value is the
-    # minimum gap between the query areas: the random square reaches egms_rand_extension * sqrt(2) from its
-    # centre (corner), and both query areas add CLIP_BUFFER_M. Overlapping query areas would put the same
-    # points into two regions, possibly of different sets
-    real_sub_buffer = real_subsidence.buffer(real_sub_buffer_value + egms_rand_extension * np.sqrt(2) + 2 * CLIP_BUFFER_M).union_all()
-    # egms coverage area without the zones around the real subsidence regions
-    allowed_area = coverage_egms.difference(real_sub_buffer)
-
-    # sampling the random points within the allowed area
-    egms_random = sample_random_points(allowed_area, n_rnd, mindist_rnd, maxit_rnd, crs = "EPSG:3035")
-
-    # the random cores: squares with half side length egms_rand_extension (metres) around the sampled points
-    egms_random["geometry"] = egms_random.geometry.buffer(egms_rand_extension, cap_style="square")
-    egms_random["clip_buffer_m"] = CLIP_BUFFER_M
-
-    # Query geometry = core + buffer, exactly as for the real subsidence regions
-    query_geoms = egms_random.geometry.buffer(egms_random["clip_buffer_m"])
-    egms_random["egms_query_bbox"] = [polygon_to_coords(g, t2wgs84) for g in query_geoms]
-
-    # the random regions only go into train, dev and cal (0, 1, 2), with a fixed seed for the split
-    egms_random["set"] = np.random.default_rng(42).choice([0, 1, 2], size=len(egms_random), p=[0.6, 0.2, 0.2])
-
-    # naming the random regions after their set with a running number per set
-    # e.g. train_1, train_2, ... dev_1, dev_2, ... cal_1, cal_2, ...
-    set_names = {0: "train", 1: "dev", 2: "cal"}
-    egms_random["location"] = egms_random["set"].map(set_names) + "_" + (egms_random.groupby("set").cumcount() + 1).astype(str)
-
-    # downloading the egms data for the random regions
-    egms_random["region_path"] = egms_random.apply(pull_egms, axis = 1, token_path=token_path, orbit = "ascending", failed_downloads=failed_downloads, t2proj=t2proj)
-    egms_random["region_path"] = egms_random.apply(pull_egms, axis = 1, token_path=token_path, orbit = "descending", failed_downloads=failed_downloads, t2proj=t2proj)
-
     # Writing the files that could not be downloaded to disk so they are not lost silently
     if failed_downloads:
         failed_path = Path(__file__).parent / "../../assets/failed_egms_downloads.csv"
@@ -949,12 +856,8 @@ def download_egms(real_sub_path, token_path, egms_coverage, n_rnd, mindist_rnd, 
     # Unzipping the egms zip files for later use
     unzip(DATA_DIR)
 
-    # Concatenating both gdfs, this is the region table all later steps read
-    # (both are in EPSG:3035 already, the to_crs only makes sure)
-    real_subsidence = real_subsidence.to_crs("EPSG:3035")
-    egms_random = egms_random.to_crs("EPSG:3035")
-
-    study_areas_gdf = pd.concat([real_subsidence, egms_random], ignore_index=True)
+    # this is the region table all later steps read (EPSG:3035 since it was read)
+    study_areas_gdf = real_subsidence
 
     # clip every burst to its region's query area, only the points there are ever used
     for _, row in study_areas_gdf.iterrows():
@@ -1054,14 +957,10 @@ def download_esa_worldcover(study_areas_gdf, index_url):
 ##############################################################################
 
 
-def main(real_sub_buffer_value, n_rnd, mindist_rnd, maxit_rnd, egms_rand_extension):
+def main():
     """
     Checks the required input file exists, sets up the project's file system, and runs the
     EGMS, GNSS and ESA WorldCover downloads in sequence.
-
-    Arguments:
-        real_sub_buffer_value, n_rnd, mindist_rnd, maxit_rnd, egms_rand_extension -- passed to
-            download_egms, see there
 
     Returns:
         study_areas_gdf -- geopandas.GeoDataFrame, the final region table (also saved to disk);
@@ -1081,10 +980,7 @@ def main(real_sub_buffer_value, n_rnd, mindist_rnd, maxit_rnd, egms_rand_extensi
     ##############################
     # Downloading the data
     study_areas_gdf = download_egms(Path(__file__).parent / "../../assets/real_subsidence_polygonbased.gpkg",
-                        Path(__file__).parent / "../../assets/token.jwt",
-                        Path(__file__).parent / "../../assets/egms_coverage_countries.geojson",
-                        real_sub_buffer_value = real_sub_buffer_value,
-                        n_rnd=n_rnd, mindist_rnd=mindist_rnd, maxit_rnd=maxit_rnd, egms_rand_extension=egms_rand_extension)
+                        Path(__file__).parent / "../../assets/token.jwt")
 
     # Use the dataframe of the regions for which egms was downloaded to select and download
     # the GNSS stations and time series.
@@ -1103,16 +999,6 @@ if __name__ == '__main__':
 
     parser.add_argument("--project-dir", dest="project_dir", type=str, required=True,
                         help="root of the project's data tree, data/{train,dev,cal,val}/ is created under it")
-    parser.add_argument("--real-sub-buffer-value", dest="real_sub_buffer_value", type=int, required=True,
-                        help="minimum gap (m) between the query areas of the real subsidence and the random regions")
-    parser.add_argument("--n-rnd", dest="n_rnd", type=int, required=True,
-                        help="number of random regions sampled across the EGMS coverage area")
-    parser.add_argument("--mindist-rnd", dest="mindist_rnd", type=int, required=True,
-                        help="minimum distance (m) between the random region centres")
-    parser.add_argument("--maxit-rnd", dest="maxit_rnd", type=int, required=True,
-                        help="upper bound on sampling attempts for the random regions")
-    parser.add_argument("--egms-rand-extension", dest="egms_rand_extension", type=int, required=True,
-                        help="half side length (m) of the square core of a random region")
 
     args = parser.parse_args()
 
@@ -1129,8 +1015,7 @@ if __name__ == '__main__':
 
     # running the whole download
     start = datetime.now()
-    study_areas_gdf = main(real_sub_buffer_value=args.real_sub_buffer_value, n_rnd=args.n_rnd, mindist_rnd=args.mindist_rnd,
-                           maxit_rnd=args.maxit_rnd, egms_rand_extension=args.egms_rand_extension)
+    study_areas_gdf = main()
 
     # the markdown log of the run, written only if the run got this far
     write_md_log("s01_download_data", start, vars(args), body=download_summary_md(study_areas_gdf))
