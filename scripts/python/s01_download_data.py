@@ -343,7 +343,7 @@ def pull_egms(row, token_path, orbit, failed_downloads, t2proj):
     area (core + clip_buffer_m). Every burst whose footprint overlaps the core by more than 10 km2 is
     downloaded, of all relative orbits (tracks), so a region can hold several tracks per orbit direction
     (the file names carry the track, so they don't collide). The finer minimum-overlap check (area and
-    number of points) follows in s05.
+    number of points) follows in s04.
     Files already on disk are skipped. Every file gets up to five attempts with a growing pause: after an error
     status of the server (a 401 also fetches a new token and search id) and after a connection that cannot be
     opened or breaks during the download. Files that fail all attempts are recorded in failed_downloads and

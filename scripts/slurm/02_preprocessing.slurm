@@ -31,7 +31,7 @@ ARGS=(
 
     # skip single steps (all run by default)
     # --no-egms                  # skip the EGMS preprocessing (quality filter, normalization stats)
-    --no-gnss                  # skip the GNSS station filter and velocity fits
+    # --no-gnss                  # skip the GNSS station filter and velocity fits
     --no-worldcover            # skip the WorldCover merge
 )
 

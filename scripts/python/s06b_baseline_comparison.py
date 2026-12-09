@@ -429,7 +429,7 @@ def train_dev_graph_files(set):
 
 def dataset_fingerprint(dev_files, settings):
     """
-    A hash of everything a cache depends on: the GRAPH files (path, size, modification time, so a rerun of s05
+    A hash of everything a cache depends on: the GRAPH files (path, size, modification time, so a rerun of s04
     changes it), the draw settings, the graph construction, the variogram settings and the version of the graph
     statistics (raise "graph_stats" whenever graph_stats changes, so both caches are recomputed). Used for the
     baselines (dev files) and the train graph statistics (train files).
@@ -592,9 +592,9 @@ def per_method_table(joined, group_col, values, methods=tuple(RESULT_RECIPE)):
 ################################################
 # Used by main.
 
-def report_md(runs, comparisons, vario_table, s05_params, train_stats, dev_stats):
+def report_md(runs, comparisons, vario_table, s04_params, train_stats, dev_stats):
     """
-    Builds the s06b markdown report: the settings of s06 (one column per run) and s05, the dataset sizes, the graph
+    Builds the s06b markdown report: the settings of s06 (one column per run) and s04, the dataset sizes, the graph
     statistics of train vs dev, one overview of the GNN of every run and the baselines, per run the training info,
     train vs dev, the tables per region, velocity and distance range and the figures (each in its own section with a
     short description, placed via s01.figure_marker), and the variograms in the appendix.
@@ -603,7 +603,7 @@ def report_md(runs, comparisons, vario_table, s05_params, train_stats, dev_stats
         runs -- list of dicts, the evaluated runs (see load_run)
         comparisons -- list of dicts, one per run in the same order (see compare_run)
         vario_table -- list of dicts, the fitted variograms with the kriging errors per region x orbit (see main)
-        s05_params -- dict, the arguments of the last s05 run (data/s05_params.json)
+        s04_params -- dict, the arguments of the last s04 run (data/s04_params.json)
         train_stats -- polars.DataFrame, the train graph statistics (see train_graph_stats)
         dev_stats -- polars.DataFrame, the dev graph statistics, one row per dev query (the baselines, see
             evaluate_baselines)
@@ -637,9 +637,9 @@ def report_md(runs, comparisons, vario_table, s05_params, train_stats, dev_stats
               "The arguments of every evaluated run, one column per run. Parameters that differ between the runs "
               "(in a grid: the varied hyperparameters) come first and are bold; with a single run none is bold.",
               s01.table_to_md(settings_rows),
-              "### s05 (graph pools)",
-              "The arguments of the last s05 run (data/s05_params.json): how the seeds and their pools were built.",
-              s01.params_to_md(s05_params),
+              "### s04 (graph pools)",
+              "The arguments of the last s04 run (data/s04_params.json): how the seeds and their pools were built.",
+              s01.params_to_md(s04_params),
               "### Dataset sizes",
               "Number of train and dev pools (one graph is drawn per pool and epoch) and node features per point "
               "(3 without GSE, 67 with).",
@@ -827,7 +827,7 @@ def compare_run(run, baselines):
 def main(project_dir, runs):
     """
     Evaluates one run or several runs of a grid on dev: loads their s06 files, the (cached) baselines, compares them
-    query by query, adds what is the same for all runs (kriging errors per variogram, s05 settings, train graph
+    query by query, adds what is the same for all runs (kriging errors per variogram, s04 settings, train graph
     statistics) and builds one report.
 
     Arguments:
@@ -862,12 +862,12 @@ def main(project_dir, runs):
                    .with_columns(((pl.col("best R2") < 0.3) | (pl.col("best model var") < 1e-6)).alias("check"))
                    .sort("region", "orbit").to_dicts())
 
-    # the s05 settings (written by s05 next to the data) and the train graph statistics (cached in data/train)
-    s05_params = json.load(open(Path(project_dir) / "data" / "s05_params.json"))
+    # the s04 settings (written by s04 next to the data) and the train graph statistics (cached in data/train)
+    s04_params = json.load(open(Path(project_dir) / "data" / "s04_params.json"))
     train_stats = train_graph_stats(settings, loaded[0]["params"]["seed"], Path(project_dir) / "data" / "train")
 
     # baselines = the dev graph statistics too (one row per dev query, see evaluate_baselines)
-    return report_md(loaded, comparisons, vario_table, s05_params, train_stats, baselines)
+    return report_md(loaded, comparisons, vario_table, s04_params, train_stats, baselines)
 
 
 

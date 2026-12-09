@@ -8,7 +8,8 @@
 #
 # Writes: the Int8 column "ts_class" into every *_PREPROCESSED.csv (all points, ring included), the core class
 # counts per region as "class_stats" in the region table, and a markdown report with figures (s01.write_md_log).
-# Used later for class-balanced sampling (s04 pre-training), class weights and the per-class evaluation.
+# Used later for class-balanced sampling (s04, for the s05 LSTM pre-training and the graphs), class weights and the
+# per-class evaluation.
 
 ##############################################################################
 #============================================================================#

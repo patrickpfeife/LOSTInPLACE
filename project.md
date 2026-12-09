@@ -1237,6 +1237,7 @@ Inline comments explain the *why* of each step. They are short, lowercase senten
 ### 12.6 Data layout and file names
 
 - **Step numbering (renumbered 2026-11-27):** s01 download, s02 preprocessing, **s03 classify time series (new)**, **s04 pre-train LSTM (new)**, s05 build training dataset (was s03), s06 / s06b train model / baseline comparison (was s04 / s04b), planned s07 ensemble (was s05) and s08 calibration (was s06); the slurm files follow the same numbers. All references in this file use the new numbers; reports and test outputs written before keep their old file names (e.g. `assets/param_logs/s04b_baseline_comparison_20261117_183921.md`, `s03_build_training_dataset_*.md`).
+  - **Update 2026-12-09:** s04 and s05 are swapped: **s04 build training dataset** (`s04_build_training_dataset.py`, `04_build_training_dataset.slurm`, writes `data/s04_params.json`; it now also selects the LSTM pre-training series) and **s05 pre-train LSTM** (`s05_pre_train_lstm.py`). Older mentions in this file of "s05" as the graph building and "s04" as the pre-training refer to the 2026-11-27 numbering; the scripts and `test/` use the new one.
 - **Project tree:**
   - `<project-dir>/data/{train,dev,cal,val}/<location>/{ascending,descending}/<burst>.csv`
   - `<project-dir>/checkpoints/<run-name>/` for the model weights of s06/s07
@@ -1387,7 +1388,7 @@ List or dict columns go into the `_complex.json`. A new list column must be adde
 
 ### 14.4 Time series classes (s03), state 2026-12-07
 
-`s03_classify_time_series.py` gives every EGMS L2b series one of 12 rule-based classes (column `ts_class` in the `*_PREPROCESSED.csv`, core counts per region in `class_stats`). Uses: class-balanced sampling in the s04 pre-training, class weights in the coupled training (§14.2), per-class evaluation, and the balance of the sets.
+`s03_classify_time_series.py` gives every EGMS L2b series one of 12 rule-based classes (column `ts_class` in the `*_PREPROCESSED.csv`, core counts per region in `class_stats`). Uses: class-balanced sampling in s04 (LSTM pre-training series of s05 and graph seeds), class weights in the coupled training (§14.2), per-class evaluation, and the balance of the sets.
 
 - **Features per series** (one least-squares fit of line + annual sine per burst, all series at once): |velocity|, seasonal amplitude and the share of the detrended variance the sine explains, rmse and R² of the line alone, signal-to-noise (std of the fit / noise from the date-to-date changes of the residuals), and the step at the burst's event date.
 - **Rules in priority order** (first one that fits wins): 1 persistent step → 2 winter-gap burst → 8 / 4 / 3 seasonal (no / small / large trend) → 7 linear no-trend (stable) → 6 / 5 linear (small / large trend) → 12 noisy → 9 / 10 / 11 non-linear (no / small / large trend). Velocity limits `small_trend` 2 and `large_trend` 5 mm/yr.
