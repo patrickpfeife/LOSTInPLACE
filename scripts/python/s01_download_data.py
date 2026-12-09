@@ -24,6 +24,7 @@ import polars as pl
 import zipfile
 import argparse
 import shapely
+import shutil
 
 from pathlib import Path
 from datetime import datetime
@@ -287,6 +288,11 @@ def write_md_log(step_name, start, params, body="", figures=None, end=None):
     PARAM_LOG_DIR.mkdir(parents=True, exist_ok=True)
     stamp = start.strftime("%Y%m%d_%H%M%S")
     md_path = PARAM_LOG_DIR / f"{step_name}_{stamp}.md"
+    prev_dir = PARAM_LOG_DIR / "previous_runs"
+    prev_dir.mkdir(exist_ok=True)
+    
+    for old in PARAM_LOG_DIR.glob(f"{step_name}_????????_??????*"):
+        shutil.move(old, prev_dir / old.name)
 
     # figures go into a subfolder with the same name as the md file. A figure whose marker (see figure_marker) is in
     # the body is linked there, inside its own section; all others are linked at the end of the body
