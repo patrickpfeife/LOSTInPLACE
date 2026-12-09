@@ -997,6 +997,6 @@ if __name__ == '__main__':
             json.dump({**vars(args), "created": start.isoformat()}, f, indent=2)
             
     # the markdown log of the run, written only if the run got this far
-    s01.write_md_log("s05_build_training_dataset", start, vars(args),
+    s01.write_md_log("s04_build_training_dataset", start, vars(args),
                      body=training_summary_md(study_areas_gdf, log, args.k_nearest, args.density))
 
