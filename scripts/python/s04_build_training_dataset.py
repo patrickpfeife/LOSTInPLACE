@@ -1,5 +1,5 @@
 #######################################
-# s05_build_training_dataset
+# s04_build_training_dataset
 
 ##############################################################################
 #============================================================================#
@@ -22,15 +22,12 @@ from pathlib import Path
 from datetime import datetime
 from pyproj import Transformer
 from rasterio.transform import rowcol
-from rasterio.windows import Window, from_bounds
+from rasterio.windows import Window
 from scipy.spatial import cKDTree
 
 ################################################
 # 1.1) Constants
 ################################################
-
-LC_CLASSES = {"Built-up": 50, "Grassland": 30, "Tree cover": 10, "Shrubland": 20,
-              "Bare / sparse vegetation": 60, "Cropland": 40}
 
 # minimum overlap of a burst with the core (m2) and minimum number of points in it
 MIN_AREA, MIN_PTS = 4_000_000, 1_000
@@ -42,6 +39,11 @@ GSE_INDEX_URL = GSE_BUCKET_URL + "alphaearth_foundations/satellite_embedding/v1/
 # the 0.8 GB index csv is reduced once to this small parquet (gitignored)
 GSE_INDEX_PATH = Path(__file__).parent / "../../assets/gse_index.parquet"
 GSE_NODATA, GSE_BANDS = -128, 64
+# the time series classes from the classification step (s03), {class number: name}
+from s03_classify_time_series import TS_CLASSES
+# the class numbers 1 ... 12 as an array; in every per-class array of this script class c sits at index c - 1
+CLASSES = np.array(list(TS_CLASSES))
+
 
 ##############################################################################
 #============================================================================#
@@ -49,10 +51,11 @@ GSE_NODATA, GSE_BANDS = -128, 64
 #============================================================================#
 ##############################################################################
 
-##############################################
-#====== Section 1: Seed Budget Helpers ======#
-##############################################
-# Used by main to count the seed-eligible points and set the budget, in the order they're first called.
+################################################
+#====== Section 1: Count and Quota Helpers =====#
+################################################
+# Used by main to count the points per burst and class and to turn the counts into class quotas, in the order
+# they're first called.
 
 def preproc_csvs_for_region(region_path):
     """
@@ -69,9 +72,10 @@ def preproc_csvs_for_region(region_path):
 
 def count_points_in_aoi(csvs, aoi, buffer_m):
     """
-    Counts the seed-eligible points of a region: per burst the points inside the overlap with the core shrunk by
-    buffer_m (in_center), over the bursts that pass MIN_AREA / MIN_PTS -- the same rules as
-    select_area_and_buffer_burst_edges, so the shares of the bursts add up to 1.
+    Counts the points of a region per burst and time series class, for the LSTM (all points of the overlap of burst
+    and core, n_core) and for the seeds (the points further than buffer_m from the overlap's edge, n_center). Only
+    the bursts that pass MIN_AREA / MIN_PTS are counted -- the same rule as select_area_and_buffer_burst_edges, so
+    the quotas computed from these counts point to exactly the points the burst step sees.
 
     Arguments:
         csvs -- list of Path, the region's preprocessed burst csvs
@@ -79,16 +83,41 @@ def count_points_in_aoi(csvs, aoi, buffer_m):
         buffer_m -- float, edge margin (m) inside the overlap
 
     Returns:
-        n_total -- int, the region's in_center points (n_center_region)
+        counts -- polars.DataFrame, one row per (accepted burst, class that occurs in it): ts_class (Int8),
+            n_center and n_core (UInt32), burst_csv (String, str of the csv path; the key to look up a burst's quotas)
     """
-    n_total = 0
-    for c in csvs:
-        # only 2 columns, cheap; the overrides keep them Float64 even in a burst clipped to 0 rows
-        b = pl.read_csv(c, columns=["easting", "northing"], schema_overrides=s02.EGMS_FLOAT_COLS)
-        pts, area_intersected, in_area = overlap_with_aoi(b, aoi)
-        if area_intersected.area >= MIN_AREA and int(in_area.sum()) >= MIN_PTS:
-            n_total += int(shapely.contains(area_intersected.buffer(-buffer_m), pts).sum())
-    return n_total
+
+    bursts = []
+
+    for csv in csvs:
+        # read only the coordinates and the ts class column
+        df = pl.read_csv(csv, columns=["easting", "northing", "ts_class"],
+                         schema_overrides=s02.EGMS_FLOAT_COLS | {"ts_class": pl.Int8})
+        # pts = one shapely Point per row; area_intersected = burst hull ∩ core; in_area = bool per row, True inside it
+        pts, area_intersected, in_area = overlap_with_aoi(df,aoi)
+
+        # only if the overlap is large enough and holds enough points the burst is counted
+        if area_intersected.area < MIN_AREA or in_area.sum() < MIN_PTS:
+            continue
+
+        # the points further than buffer_m from the overlap's edge (seed-eligible)
+        in_center = shapely.contains(area_intersected.buffer(-buffer_m), pts)
+
+        # per class: the center points (sum of the bool column) and all points of the overlap (number of rows)
+        per_burst = (df.select("ts_class")
+                 .with_columns(pl.Series("in_area", in_area), pl.Series("in_center", in_center))
+                 .filter(pl.col("in_area"))                                            # only the overlap
+                 .group_by("ts_class")
+                 .agg(pl.col("in_center").sum().alias("n_center"), pl.len().alias("n_core"))
+                 .with_columns(pl.lit(str(csv)).alias("burst_csv")))
+
+        bursts.append(per_burst)
+
+    # handling the edge case of no burst passing the min area and min points check.
+    if not bursts:
+        return pl.DataFrame(schema={"ts_class": pl.Int8, "n_center": pl.UInt32, "n_core": pl.UInt32, "burst_csv": pl.String})
+
+    return pl.concat(bursts)
 
 
 def overlap_with_aoi(burst, aoi):
@@ -110,38 +139,188 @@ def overlap_with_aoi(burst, aoi):
     return pts, area_intersected, in_area
 
 
-def assign_n_seed_points_to_regions(study_areas_gdf, k_nearest, density):
+def assign_n_seed_points_to_regions(counts, count_col, p, m):
     """
-    Seed budget that every region of one set gets, so all regions contribute equally (small regions give what they
-    have): the seed capacity of an average region of the set. THE GDF MUST BE FILTERED TO ONE SET (train, dev or cal).
+    Turns the counts into point quotas per burst and class, set by set: per set the class quotas Q_c
+    (set_class_quotas, from the pooled shares p), each Q_c spread over the set's regions with the region exponent m
+    (split_with_overflow), and each region's quota over its bursts by their share of the region's points of that
+    class. Used for the LSTM (count_col = "n_core") and for the seeds (count_col = "n_center"); the quotas are still
+    point numbers (floats), the seeds are derived from them afterwards (find_n_seed_points).
 
     Arguments:
-        study_areas_gdf -- geopandas.GeoDataFrame, the regions of one set, with n_center_region (see main)
-        k_nearest, density -- see find_n_seed_points
+        counts -- polars.DataFrame, one row per (burst, class) of all sets, with burst_csv, ts_class, n_center, n_core,
+            location and set (see main, phase 1)
+        count_col -- str, "n_core" or "n_center", the column the quotas are computed from
+        p -- numpy float array (len(CLASSES),), the pooled target class shares (see pooled_class_shares)
+        m -- float in [0, 1], region exponent: 0 = every region the same share, 1 = by the region's size
 
     Returns:
-        budget -- int, seeds per region
+        counts -- polars.DataFrame, the input with one new Float64 column f"q_{count_col}": the burst's quota of
+            points of that class (0 where the class has no quota)
     """
-    n_per_region = int(study_areas_gdf["n_center_region"].sum() // len(study_areas_gdf))
-    return find_n_seed_points(n_per_region, k_nearest, density)
+
+    out = []
+
+    for s in counts["set"].unique():
+        cs = counts.filter(pl.col("set") == s)
+
+        # the set's points per class, as a dict {class: count}:
+        # .group_by splits the rows by class, .agg sums count_col within every group, and the resulting
+        # (class, count) rows from .iter_rows are turned into the dict
+        sums = dict(cs.group_by("ts_class").agg(pl.col(count_col).sum()).iter_rows())
+        # the comprehension looks up the values in the order of CLASSES, 0 for classes the set doesn't have
+        N_set = np.array([sums.get(c, 0) for c in CLASSES])
+
+        # the points every class of the set has to deliver (Q_c)
+        Q = set_class_quotas(N_set, p)
+
+        # the points of every class per region (n_rc)
+        regions = cs.group_by("location", "ts_class").agg(pl.col(count_col).sum().alias("n_rc"))
+
+        # per class with a quota: spread Q_c over the regions, the region quotas q_rc go into a column next to n_rc
+        q_rc_list = []
+
+        for c in (CLASSES[Q > 0]):
+            df = regions.filter(pl.col("ts_class") == c)
+            q_rc = split_with_overflow(Q[c-1], df["n_rc"].to_numpy(), m)
+            q_rc_list.append(df.with_columns(pl.Series("q_rc", q_rc)))
+
+        # one row per (region, class with a quota): location, ts_class, n_rc, q_rc
+        region_quotas = pl.concat(q_rc_list)
+
+        # region quota and region total onto every burst row of that region and class; left join, so the burst rows
+        # of classes without a quota stay (with null)
+        cs_joined = cs.join(region_quotas, on=["location", "ts_class"], how="left")
+
+        # burst quota = region quota x burst's share of the region's points of that class
+        cs_joined = cs_joined.with_columns(
+            pl.when(pl.col("n_rc") > 0)
+              .then(pl.col("q_rc") * pl.col(count_col) / pl.col("n_rc"))
+              .otherwise(0.0)            # n_rc null (Q = 0) or 0 (no points of the class in the region)
+              .alias(f"q_{count_col}")
+        ).drop("n_rc", "q_rc")           # helper columns not needed anymore
+
+        out.append(cs_joined)
+
+    return pl.concat(out)                # counts of all sets + q_n_center (or q_n_core)
 
 
-def find_n_seed_points(n_pts, k_nearest, density):
+def pooled_class_shares(counts, count_col, n):
     """
-    Seed capacity of a set of points: every seed reserves 4 * k_nearest points for its candidate pool, and only a
-    share density of that maximum is used, so the pools do not exhaust the area. E.g. 1,000,000 in_center points
-    with k_nearest = 25 and density = 0.66 give 6,600 seeds.
+    Target share of every class, pooled over all sets: p_c = N_c ** n / sum_k N_k ** n with N_c the points of
+    class c over all bursts. The exponent tempers the natural shares: n = 1 keeps them, n = 0 gives every present
+    class the same share. The same p is used for every set (see set_class_quotas).
 
     Arguments:
-        n_pts -- int, number of seed-eligible (in_center) points
-        k_nearest -- int, number of pool points per seed
-        density -- float in (0, 1]
+        counts -- polars.DataFrame, one row per (burst, class) of all sets (see main, phase 1)
+        count_col -- str, "n_core" or "n_center"
+        n -- float in [0, 1], class exponent
 
     Returns:
-        n_seeds -- int, the seed capacity
+        p -- numpy float array (len(CLASSES),), the shares in the order of CLASSES; they add up to 1, classes
+            without points get exactly 0
     """
-    capacity = n_pts // (4 * k_nearest)
-    return int(capacity * density)
+    # this sums the class counts over all bursts
+    # N is a df with as many rows as classes that occur, the class count in each row
+    N = counts.group_by("ts_class").agg(pl.col(count_col).sum())
+
+    # Turning the class counts into a numpy array in the order of CLASSES, 0 for classes that don't occur
+    lookup = dict(zip(N["ts_class"], N[count_col]))
+    class_counts = np.array([lookup.get(c, 0) for c in CLASSES])
+    # only the present classes get a share; the mask is needed because 0 ** 0 = 1 would give an absent class a
+    # share when n = 0
+    present = class_counts > 0
+    p = np.zeros(len(CLASSES)); p[present] = class_counts[present] ** n / (class_counts[present] ** n).sum()
+
+    return p
+
+
+def set_class_quotas(N_set, p):
+    """
+    Class quotas of one set: the pooled shares p, renormalised over the classes the set has, scaled to the largest
+    total the set can deliver. That total is T = min_c N_c / p_c, so the class that runs out first is taken in full
+    and every other class gets T * p_c (never more than it has).
+
+    Arguments:
+        N_set -- numpy array (len(CLASSES),), the set's points per class (count_col summed over its bursts)
+        p -- numpy float array (len(CLASSES),), the pooled shares (see pooled_class_shares)
+
+    Returns:
+        Q -- numpy float array (len(CLASSES),), the points every class of the set has to deliver (0 if absent)
+    """
+    # take out classes that are not present in the set
+    present_classes = N_set > 0
+
+    # the pooled shares renormalised over the present classes, so they add up to 1 again
+    p_s = p[present_classes] / p[present_classes].sum()
+
+    # largest total the set can deliver with these shares: the class that runs out first decides
+    T = (N_set[present_classes] / p_s).min()
+
+    # the quota per class; the minimum only guards against float error for the class that is taken in full
+    Q = np.zeros(len(CLASSES)); Q[present_classes] = np.minimum(T * p_s, N_set[present_classes])
+
+    return Q
+
+
+def split_with_overflow(quota, avail, m):
+    """
+    Spreads the quota of one class over the regions of a set with weights avail ** m. A region never delivers more
+    than it has: a region that would get too much gives everything it has and is closed, and the rest is spread
+    again over the regions still open, until everything fits.
+
+    Arguments:
+        quota -- float, Q_c of one class in one set (never more than avail.sum(), see set_class_quotas)
+        avail -- numpy array (R,), the points of that class per region (n_rc)
+        m -- float in [0, 1], region exponent: 0 = every region the same share, 1 = by the region's size
+
+    Returns:
+        share -- numpy float array (R,), the quota of every region (q_rc), in the order of avail; adds up to quota
+    """
+    avail = np.asarray(avail, dtype=float)    # points of this class per region, shape (R,)
+    share = np.zeros(len(avail))              # result: points each region delivers
+    open_ = avail > 0                         # regions that can still take more; empty regions start closed
+
+    while open_.any():
+        # what the open regions still have to deliver: quota minus what the closed (full) regions already give
+        rest = quota - share[~open_].sum()
+
+        # split the rest over the open regions by their weight
+        w = avail[open_] ** m
+        share[open_] = rest * w / w.sum()
+
+        # regions that got more than they have
+        over = open_ & (share > avail)
+        if not over.any():
+            break                             # everything fits, done
+
+        # those regions give everything they have and are closed; the next pass splits the new rest
+        share[over] = avail[over]
+        open_ = open_ & ~over
+
+    return share
+
+
+def find_n_seed_points(q_points, k_nearest, pool_factor):
+    """
+    Turns the seed point quotas into numbers of seeds: every seed later takes up to k_nearest pool points around it,
+    so the point quota is divided by pool_factor * k_nearest and rounded up. On average every seed then has
+    pool_factor * k_nearest seed-eligible points of its class and burst for itself. E.g. quotas [0, 30, 4000] with
+    k_nearest = 25 and pool_factor = 2 give [0, 1, 80] seeds.
+
+    Arguments:
+        q_points -- numpy float array, the seed point quota per (burst, class) row (q_n_center)
+        k_nearest -- int, maximum number of pool points per seed
+        pool_factor -- float >= 1, seed-eligible points per seed in units of k_nearest
+
+    Returns:
+        n_seeds -- numpy int64 array, the seeds per (burst, class), same length and order as q_points
+    """
+    n_seeds = q_points / (pool_factor * k_nearest)
+    # round up so every class with a quota gets at least one seed, even if the computed number was smaller than one
+    n_seeds = np.ceil(n_seeds)
+    # ceil returns float so turn into integers
+    return n_seeds.astype(np.int64)
 
 
 ################################################
@@ -196,26 +375,21 @@ def select_area_and_buffer_burst_edges(burst, aoi, buffer_m):
     return burst, area_intersected, n_pts
 
 
-def select_seed_nodes(n_seed_points, wc_merged_path, burst, area_intersected, burst_name, seed_log,
-                        min_dist_seeds=100.0, cell_size_m=2000.0, grid_share=2/3,
-                        strat_exponent=0.5, rng_seed=42):
+def select_seed_nodes(seeds_per_class, class_order, burst, burst_name, seed_log, min_dist_seeds=100.0, rng_seed=42):
     """
-    Flags seed points: 2/3 spread equally over a 2 x 2 km grid (random within each cell), 1/3
-    stratified over land cover with extra weight on small classes. Only points with in_center == 1
-    (outside the edge margin) can become seeds. In both phases a seed must be at least min_dist_seeds
-    from every seed chosen so far. Shortfalls are not redistributed; intended vs real counts go to seed_log.
+    Flags the seed points of a burst, class by class: per class the burst's seed quota is drawn at random among the
+    in_center points of that class, and every seed must be at least min_dist_seeds from every seed chosen so far.
+    The classes pick from rarest to most common, so the common classes can't block the few places of a rare class.
+    Shortfalls are not redistributed; intended vs found per class go to seed_log.
 
     Arguments:
-        n_seed_points -- int, intended number of seeds for this burst
-        wc_merged_path -- str or Path, WorldCover file of the region
-        burst -- polars.DataFrame with easting, northing, longitude, latitude, in_center
-        area_intersected -- shapely geometry (EPSG:3035), defines the grid origin
+        seeds_per_class -- dict {int class: int seeds}, the burst's seed quota per class (a missing class = 0 seeds)
+        class_order -- list of int, the set's classes from rarest to most common (see main, phase 2)
+        burst -- polars.DataFrame, all points of the overlap with easting, northing, in_center and ts_class
         burst_name -- str, used in the log
-        seed_log -- list, one dict with the intended vs real counts of this burst is appended (markdown log of the run)
-        min_dist_seeds -- float, minimum distance between any two seeds (0 = off)
-        cell_size_m -- float, grid cell size
-        grid_share -- float, share of seeds placed on the grid
-        strat_exponent -- float, class weight = class size ** strat_exponent
+        seed_log -- list, one dict {"burst": burst_name, "per class": {class: (intended, found)}} is appended
+            (markdown log of the run)
+        min_dist_seeds -- float, minimum distance (m) between any two seeds (0 = off)
         rng_seed -- int, seed for reproducibility
 
     Returns:
@@ -231,10 +405,6 @@ def select_seed_nodes(n_seed_points, wc_merged_path, burst, area_intersected, bu
     xs, ys = E.tolist(), N.tolist()
     # chosen[i] marks whether eligible point i became a seed
     chosen = np.zeros(len(elig), dtype=bool)
-
-    # split the intended seeds into the grid share and the stratified share
-    n_grid = int(round(n_seed_points * grid_share))
-    n_strat = n_seed_points - n_grid
 
     # spatial hash of the accepted seeds for the minimum distance
     # hash cell size = min_dist_seeds, so a seed that is too close must lie in the same or one of the 8 neighbouring cells
@@ -273,79 +443,62 @@ def select_seed_nodes(n_seed_points, wc_merged_path, burst, area_intersected, bu
                 n_acc += 1
         return n_acc
 
-    # 1) grid phase: group the points by cell and give every occupied cell the same quota
-    # counters for the log
-    n_cells, n_grid_real, strat_real = 0, 0, {}
-    if len(elig) > 0 and n_seed_points > 0:
-        # cell id per point: column index * 1e6 + row index of a grid anchored at the overlap's lower left corner
-        xmin, ymin, _, _ = area_intersected.bounds
-        cell = (np.floor((E - xmin) / cell_size_m).astype(np.int64) * 1_000_000
-                + np.floor((N - ymin) / cell_size_m).astype(np.int64))
-        # sort by cell id and split into one index array per occupied cell
-        order = np.argsort(cell, kind="stable")
-        _, starts = np.unique(cell[order], return_index=True)
-        groups = np.split(order, starts[1:])
-        n_cells = len(groups)
+    # the class of every eligible point, in the same order as elig (so position i in cls = position i in elig)
+    cls = burst["ts_class"].to_numpy()[elig]
 
-        # equal quota per cell, the remainder is spread as +1 over randomly picked cells
-        base, extra = divmod(n_grid, n_cells)
-        quotas = np.full(n_cells, base)
-        quotas[rng.choice(n_cells, size=extra, replace=False)] += 1
+    # {class: (intended, found)} for the log
+    per_class = {}
 
-        for group, quota in zip(groups, quotas):
-            take(group, quota)
-        n_grid_real = int(chosen.sum())
+    # the classes pick their seeds one after the other, rarest first
+    for c in class_order:
+        n = seeds_per_class.get(c, 0)
+        if n == 0:
+            continue
+        # positions within elig of the class-c points, the form take expects
+        idx = np.flatnonzero(cls == c)
+        # found < intended: too many class-c points were closer than min_dist_seeds to seeds already chosen
+        per_class[c] = (n, take(idx, n))
 
-        # 2) stratified phase over land cover, weights ~ class size ** strat_exponent
-        if n_strat > 0:
-            # land cover class of every eligible point
-            lc = sample_landcover(wc_merged_path, burst["longitude"].to_numpy()[elig], burst["latitude"].to_numpy()[elig])
-            # still unchosen points per land cover class, empty classes are dropped
-            avail = {name: np.flatnonzero((lc == code) & ~chosen) for name, code in LC_CLASSES.items()}
-            avail = {name: idx for name, idx in avail.items() if len(idx) > 0}
-            if avail:
-                # exponent < 1 gives small classes more seeds than their size share would
-                w = np.array([len(idx) ** strat_exponent for idx in avail.values()])
-                raw = n_strat * w / w.sum()
-                # round down, then hand the leftover seeds to the classes with the largest remainders
-                n_c = np.floor(raw).astype(int)
-                n_c[np.argsort(-(raw - n_c))[:n_strat - n_c.sum()]] += 1
-                for (name, idx), n in zip(avail.items(), n_c):
-                    strat_real[name] = (int(n), take(idx, n))
-
-    # intended vs real counts, collected for the markdown log that is written at the end of the run
-    n_real = int(chosen.sum())
-    seed_log.append({"burst": burst_name, "intended": n_seed_points, "real": n_real,
-                     "grid intended": n_grid, "grid real": n_grid_real, "occupied cells": n_cells,
-                     "stratified": strat_real})
+    # intended vs found per class, collected for the markdown log that is written at the end of the run
+    seed_log.append({"burst": burst_name, "per class": per_class})
 
     # map the chosen eligible points back to the full burst rows
     seed = np.zeros(burst.height, dtype=np.int8)
     seed[elig[chosen]] = 1
+
     return burst.with_columns(pl.Series("seed", seed))
 
 
-def sample_landcover(wc_path, lon, lat):
+def select_lstm_series(burst, lstm_per_class, rng_seed=43):
     """
-    Samples the WorldCover class at every point via one windowed read over the points' bounding box.
+    Flags the series of a burst that go into the LSTM pre-training set (s05): per class the burst's LSTM quota is
+    drawn at random among all points of the overlap of that class. No minimum distance and no edge margin, the LSTM
+    only sees single series. Independent of the seeds and pools: a row can be an LSTM series and a seed or pool point.
 
     Arguments:
-        wc_path -- str or Path, the region's merged WorldCover file (EPSG:4326)
-        lon, lat -- numpy arrays, the point coordinates
+        burst -- polars.DataFrame, all points of the overlap with ts_class
+        lstm_per_class -- dict {int class: int series}, the burst's LSTM quota per class
+        rng_seed -- int, seed for reproducibility (not the seeds' 42, so the two draws use different random sequences)
 
     Returns:
-        lc -- numpy uint8 array, the class per point (0 = no data / outside the raster)
+        burst -- the input with an int8 column "lstm" (1 = series is in the LSTM set, 0 = not)
     """
-    with rasterio.open(wc_path) as ds:
-        win = from_bounds(lon.min(), lat.min(), lon.max(), lat.max(), ds.transform).round_offsets().round_lengths()
-        arr = ds.read(1, window=win, boundless=True, fill_value=0)
-        tr = ds.window_transform(win)
-    col = np.floor((lon - tr.c) / tr.a).astype(np.int64)
-    row = np.floor((lat - tr.f) / tr.e).astype(np.int64)
-    ok = (row >= 0) & (row < arr.shape[0]) & (col >= 0) & (col < arr.shape[1])
-    lc = np.zeros(len(lon), dtype=np.uint8)
-    lc[ok] = arr[row[ok], col[ok]]
-    return lc
+    rng = np.random.default_rng(rng_seed)
+
+    # extracting the classes in a numpy compatible format
+    cls = burst["ts_class"].to_numpy()
+
+    # the flag per row, nothing selected at the start
+    lstm = np.zeros(burst.height, dtype=np.int8)
+
+    # for every class the series are drawn at random, without drawing a row twice
+    for c, n in lstm_per_class.items():
+        idx = np.flatnonzero(cls == c)
+        # the quota was rounded up in main, so it can be one more than the points there are
+        pick = rng.choice(idx, size=min(n, len(idx)), replace=False)
+        lstm[pick] = 1
+
+    return burst.with_columns(pl.Series("lstm", lstm))
 
 
 def select_candidate_pool(burst, k_nearest, max_dist, mu_mu_dist, sigma_mu_dist, mu_sigma_dist, sigma_sigma_dist, min_dist_pool, tolerance, max_tries, rng_seed=42):
@@ -391,7 +544,7 @@ def select_candidate_pool(burst, k_nearest, max_dist, mu_mu_dist, sigma_mu_dist,
         cand = np.asarray(tree.query_ball_point(xy[i], r=max_dist), dtype=np.int64)
         cand = cand[np.argsort(np.hypot(xy[cand, 0] - xy[i, 0], xy[cand, 1] - xy[i, 1]))]
         # pools can be smaller than k_nearest in sparse areas, the minimum size is applied at training time
-        pool = find_pool_points(cand, available, k_nearest, xy, xy[i], mu_mu_dist, sigma_mu_dist, 
+        pool = find_pool_points(cand, available, k_nearest, xy, xy[i], mu_mu_dist, sigma_mu_dist,
                                 mu_sigma_dist, sigma_sigma_dist, min_dist_pool, tolerance, max_tries, rng)
 
         # the seed and its pool points get the seed's pid
@@ -450,7 +603,7 @@ def find_pool_points(cand_idx, available, k_nearest, xy, seed_xy, mu_mu_dist, si
     # the sector of every free point, from its direction as seen from the seed
     angle = np.arctan2(xy[free, 1] - seed_xy[1], xy[free, 0] - seed_xy[0])
     sector = (np.floor((angle + np.pi) / (2 * np.pi) * n_sectors).astype(np.int64)) % n_sectors
-    
+
     # bookkeeping which points are already chosen
     taken = np.zeros(len(free), dtype=bool)
     pool = []
@@ -472,7 +625,7 @@ def find_pool_points(cand_idx, available, k_nearest, xy, seed_xy, mu_mu_dist, si
                 target = max(rng.normal(mu, sigma), 0.0)
 
                 # creates boolean mask that returns T for a point in the right sector,
-                # that is not taken yet and within the distance tolerance 
+                # that is not taken yet and within the distance tolerance
                 mask = (sector == s) & ~taken & (np.abs(d - target) <= tolerance)
 
                 if mask.any():
@@ -521,25 +674,34 @@ def load_gse_index(year):
 
 def retrieve_feature_information(graph_paths, core, gse_index, gse_log):
     """
-    Samples the GSE embedding (GSE_YEAR) at every point of a region's GRAPH tables and adds it as int8 columns
-    gse_0 ... gse_63 (raw quantised, de-quantised at training time). Every tile touching the core is opened once,
-    and per tile only the internal blocks that contain points are read, all 64 bands at once. A value only counts
-    if it is not GSE_NODATA, so a point outside a tile's footprint (tile rectangles of neighbouring UTM zones
-    overlap) or over nodata can still be filled by another tile.
+    Samples the GSE embedding (GSE_YEAR) at the pool points (seeds included, the rows with a seed_pid) of a region's
+    GRAPH tables and adds it as int8 columns gse_0 ... gse_63 (raw quantised, de-quantised at training time). The
+    LSTM-only rows are not looked up and get null in all 64 columns, so "not sampled" (null) stays apart from "no
+    GSE at this point" (GSE_NODATA). Every tile touching the core is opened once, and per tile only the internal
+    blocks that contain points are read, all 64 bands at once. A value only counts if it is not GSE_NODATA, so a
+    point outside a tile's footprint (tile rectangles of neighbouring UTM zones overlap) or over nodata can still be
+    filled by another tile.
 
     Arguments:
         graph_paths -- list of str, the region's GRAPH parquet files (see build_train_dataset_per_burst)
         core -- shapely Polygon, the region's core (EPSG:3035)
         gse_index -- polars.DataFrame, the tile index of GSE_YEAR (see load_gse_index)
-        gse_log -- list, one dict per GRAPH file with the number of points without GSE is appended (markdown log)
+        gse_log -- list, one dict per GRAPH file with its pool points and the number of them without GSE is appended
+            (markdown log)
 
     Returns:
         None -- overwrites every GRAPH file with the gse columns added
     """
     # all GRAPH tables of the region fit into memory, each gets an int8 array for the 64 bands and a filled mask
     graphs = [pl.read_parquet(p) for p in graph_paths]
+
+    # only the graph points get gse, not the lstm series
+    # so for every graph file, a mask is created for those points that are used in graphs
+    in_graph = [g["seed_pid"].is_not_null().to_numpy() for g in graphs]
+
     gse = [np.full((g.height, GSE_BANDS), GSE_NODATA, dtype=np.int8) for g in graphs]
-    filled = [np.zeros(g.height, dtype=bool) for g in graphs]
+    # the LSTM-only rows count as done from the start, so the tile loop below never looks them up
+    filled = [~m for m in in_graph]
 
     # GDAL shall not list the bucket directory when a tile is opened, and retry failed range requests.
     # HTTP/2 multiplexing, merged range requests and threaded decompression read a block (64 bands) in ~3 s instead of ~10 s
@@ -590,12 +752,14 @@ def retrieve_feature_information(graph_paths, core, gse_index, gse_log):
                         gse[t][idx[in_b][ok][m]] = vals[ok][m]
                         filled[t][idx[in_b][ok][m]] = True
 
-    # add the 64 columns and overwrite every GRAPH file; points without GSE keep GSE_NODATA and go to the log
-    for p, g, arr, done in zip(graph_paths, graphs, gse, filled):
-        g = g.with_columns([pl.Series(f"gse_{i}", arr[:, i]) for i in range(GSE_BANDS)])
+    # add the 64 columns and overwrite every GRAPH file; pool points without GSE keep GSE_NODATA and go to the log,
+    # the rows not in a pool are set to null (scatter keeps the int8 dtype)
+    for p, g, arr, done, m in zip(graph_paths, graphs, gse, filled, in_graph):
+        gse_cols = [pl.Series(f"gse_{i}", arr[:, i]).scatter(np.flatnonzero(~m), None) for i in range(GSE_BANDS)]
+        g = g.with_columns(gse_cols)
         g.write_parquet(p)
         gse_log.append({"region": Path(p).parent.parent.name, "graph file": Path(p).name,
-                        "points": len(done), "without GSE": int((~done).sum())})
+                        "points": int(m.sum()), "without GSE": int((~done).sum())})
 
 
 def tiles_for_core(core, gse_index):
@@ -627,88 +791,129 @@ def tiles_for_core(core, gse_index):
 ##################################################
 # Used at the end of a run, for the step's part of the markdown log (see s01.write_md_log).
 
-def training_summary_md(study_areas_gdf, log, k_nearest, density):
+def training_summary_md(study_areas_gdf, quotas, log, params):
     """
-    Builds the s05 part of the markdown log: seeds (= graphs) and pool points per set, the budget calculation
-    per set and its effect per region, the seed placement (grid vs land cover) and the points without GSE.
+    Builds the s04 part of the markdown log: what was planned (class quotas per set) and what was drawn (LSTM series,
+    seeds and pools), per set, per class and per region.
 
     Arguments:
         study_areas_gdf -- geopandas.GeoDataFrame, the region table after main
-        log -- dict, the lists "bursts", "seeds" and "gse" collected during the run (see main)
-        k_nearest, density -- the arguments of the run, to show the budget formula
+        quotas -- polars.DataFrame, one row per (burst, class) with the counts and quotas (see main, phase 2)
+        log -- dict, the lists "bursts", "seeds" and "gse" collected during the run (see build_train_dataset_per_burst,
+            select_seed_nodes and retrieve_feature_information)
+        params -- dict, the arguments of the run (vars(args))
 
     Returns:
         body -- str, markdown
     """
-    set_names = {0: "train", 1: "dev", 2: "cal"}
+    set_names = {0: "train", 1: "dev", 2: "cal", 3: "val"}
     regions = study_areas_gdf.loc[study_areas_gdf["set"].isin(set_names)]
     region_set = dict(zip(regions["location"], regions["set"]))
+    k = params["k_nearest"]
 
-    # the per burst and per GRAPH file entries summed up per region
-    per_region = {}
+    def pct(a, b):
+        return f"{100 * a / b:.0f}%" if b else ""
+
+    def class_name(c):
+        return f"{c} {TS_CLASSES[c]}"
+
+    # the per burst entries summed up per region
+    keys = ["bursts", "accepted", "lstm", "seeds", "pool points", "without GSE"]
+    per_region = {l: dict.fromkeys(keys, 0) for l in regions["location"]}
+    # and per set and class (index = class - 1)
+    per_class = {s: {key: np.zeros(len(CLASSES), dtype=np.int64)
+                     for key in ["lstm drawn", "seeds intended", "seeds found", "small pools"]} for s in set_names}
+
     for e in log["bursts"]:
-        r = per_region.setdefault(e["region"], {"bursts": 0, "accepted": 0, "capacity": 0, "seeds": 0, "pool points": 0, "without GSE": 0})
+        r, s = per_region[e["region"]], region_set[e["region"]]
         r["bursts"] += 1; r["accepted"] += int(e["accepted"])
-        r["capacity"] += e["capacity"]; r["seeds"] += e["seeds"]; r["pool points"] += e["pool points"]
+        for key in ["lstm", "seeds", "pool points"]:
+            r[key] += e[key]
+        for c, n in e["lstm per class"].items():
+            per_class[s]["lstm drawn"][c - 1] += n
+        for c, n in e["small pools per class"].items():
+            per_class[s]["small pools"][c - 1] += n
+    for e in log["seeds"]:
+        s = region_set[e["burst"].split("/")[0]]
+        for c, (n_int, n_found) in e["per class"].items():
+            per_class[s]["seeds intended"][c - 1] += n_int
+            per_class[s]["seeds found"][c - 1] += n_found
     for e in log["gse"]:
         per_region[e["region"]]["without GSE"] += e["without GSE"]
 
-    region_rows, set_rows, budget_rows = [], [], []
-    for row in regions.itertuples():
-        r = per_region.get(row.location, {"bursts": 0, "accepted": 0, "capacity": 0, "seeds": 0, "pool points": 0, "without GSE": 0})
-        region_rows.append({"region": row.location, "set": set_names[row.set], "bursts accepted": f"{r['accepted']} of {r['bursts']}",
-                            "in_center points": f"{int(row.n_center_region):,}", "capacity": f"{r['capacity']:,}",
-                            "budget": f"{int(row.n_seed_points_per_region):,}", "seeds": f"{r['seeds']:,}",
-                            "capped by the budget": "yes" if r["capacity"] > row.n_seed_points_per_region else "",
-                            "mean pool size": round(r["pool points"] / r["seeds"], 1) if r["seeds"] else "",
-                            "points without GSE": r["without GSE"]})
+    # the planned numbers per set and class, from the quota table
+    planned = quotas.group_by("set", "ts_class").agg(
+        pl.col("n_core", "q_n_core", "lstm", "n_center", "q_n_center", "seeds").sum())
+    planned = {(r["set"], r["ts_class"]): r for r in planned.iter_rows(named=True)}
 
-    # sorted by set, then by number of seeds
-    region_rows.sort(key=lambda r: (list(set_names.values()).index(r["set"]), -int(r["seeds"].replace(",", ""))))
+    set_rows, quota_rows, lstm_rows, graph_rows, region_rows = [], [], [], [], []
 
     for s, name in set_names.items():
         q = regions.loc[regions["set"] == s]
-        rs = [per_region.get(l, {"accepted": 0, "capacity": 0, "seeds": 0, "pool points": 0, "without GSE": 0}) for l in q["location"]]
-        budget = int(q["n_seed_points_per_region"].iloc[0]) if len(q) else 0
-        cap, seeds = sum(r["capacity"] for r in rs), sum(r["seeds"] for r in rs)
-        pool = sum(r["pool points"] for r in rs)
-        set_rows.append({"set": name, "regions": len(q), "bursts accepted": sum(r["accepted"] for r in rs),
+        rs = [per_region[l] for l in q["location"]]
+        seeds, pool = sum(r["seeds"] for r in rs), sum(r["pool points"] for r in rs)
+        set_rows.append({"set": name, "regions": len(q),
+                         "bursts accepted": f"{sum(r['accepted'] for r in rs)} of {sum(r['bursts'] for r in rs)}",
                          "GRAPH files": int(sum(len(g or []) for g in q["graph_file_list"])),
+                         "LSTM series": f"{sum(r['lstm'] for r in rs):,}",
                          "seeds (= graphs)": f"{seeds:,}", "pool points": f"{pool:,}",
                          "mean pool size": round(pool / seeds, 1) if seeds else "",
                          "points without GSE": sum(r["without GSE"] for r in rs)})
-        budget_rows.append({"set": name, "regions": len(q), "mean in_center points": f"{int(q['n_center_region'].mean()) if len(q) else 0:,}",
-                            "budget per region": f"{budget:,}",
-                            "regions below the budget (give all)": sum(r["capacity"] <= budget for r in rs),
-                            "regions capped": sum(r["capacity"] > budget for r in rs),
-                            "capacity": f"{cap:,}", "seeds": f"{seeds:,}",
-                            "share of the capacity used": f"{100 * seeds / cap:.0f}%" if cap else ""})
 
-    # seed placement: grid phase and land cover stratified phase, summed per set
-    placement = {s: {"grid intended": 0, "grid real": 0, "stratified intended": 0, "stratified real": 0} for s in set_names}
-    classes = {s: {} for s in set_names}
-    for e in log["seeds"]:
-        s = region_set[e["burst"].split("/")[0]]
-        placement[s]["grid intended"] += e["grid intended"]; placement[s]["grid real"] += e["grid real"]
-        for c, (n_int, n_real) in e["stratified"].items():
-            placement[s]["stratified intended"] += n_int; placement[s]["stratified real"] += n_real
-            classes[s][c] = classes[s].get(c, 0) + n_real
-    placement_rows = [{"set": set_names[s], **{k: f"{v:,}" for k, v in d.items()}} for s, d in placement.items()]
-    class_rows = [{"set": set_names[s], **{c: f"{classes[s].get(c, 0):,}" for c in LC_CLASSES}} for s in set_names]
+        pc = per_class[s]
+        for c in CLASSES:
+            c = int(c)
+            p = planned.get((s, c))
+            if p is not None:
+                quota_rows.append({"set": name, "class": class_name(c),
+                                   "core points": f"{p['n_core']:,}", "LSTM quota": f"{p['lstm']:,}",
+                                   "core taken": pct(p["q_n_core"], p["n_core"]),
+                                   "center points": f"{p['n_center']:,}",
+                                   "seed point quota": f"{round(p['q_n_center']):,}",
+                                   "center taken": pct(p["q_n_center"], p["n_center"]),
+                                   "seeds intended": f"{p['seeds']:,}"})
+                if p["lstm"]:
+                    drawn = int(pc["lstm drawn"][c - 1])
+                    lstm_rows.append({"set": name, "class": class_name(c), "quota": f"{p['lstm']:,}",
+                                      "drawn": f"{drawn:,}", "drawn / quota": pct(drawn, p["lstm"])})
+            n_int, n_found = int(pc["seeds intended"][c - 1]), int(pc["seeds found"][c - 1])
+            if n_int:
+                small = int(pc["small pools"][c - 1])
+                graph_rows.append({"set": name, "class": class_name(c), "seeds intended": f"{n_int:,}",
+                                   "seeds found": f"{n_found:,}", "found / intended": pct(n_found, n_int),
+                                   f"pools < {k} points": f"{small:,}", "share of small pools": pct(small, n_found)})
+
+    for row in regions.itertuples():
+        r = per_region[row.location]
+        region_rows.append({"region": row.location, "set": set_names[row.set],
+                            "bursts accepted": f"{r['accepted']} of {r['bursts']}", "LSTM series": f"{r['lstm']:,}",
+                            "seeds": f"{r['seeds']:,}", "pool points": f"{r['pool points']:,}",
+                            "mean pool size": round(r["pool points"] / r["seeds"], 1) if r["seeds"] else "",
+                            "points without GSE": r["without GSE"]})
+    # sorted by set, then by number of seeds
+    region_rows.sort(key=lambda r: (list(set_names.values()).index(r["set"]), -int(r["seeds"].replace(",", ""))))
 
     return "\n\n".join([
         "## Summary", s01.table_to_md(set_rows),
-        "## Budget per set",
-        f"Every region of a set gets the same seed budget, the seed capacity of an average region of the set: "
-        f"budget = (mean in_center points // (4 * k_nearest)) * density, with k_nearest = {k_nearest}, density = {density}. "
-        f"A burst gets min(budget * its share of the region's in_center points, its own capacity), so large regions are "
-        f"capped at the budget and small ones give everything they have; nothing is redistributed.",
-        s01.table_to_md(budget_rows),
-        "## Seeds per region", s01.table_to_md(region_rows),
-        "## Seed placement",
-        "2/3 of the seeds on a 2 x 2 km grid, 1/3 stratified over the WorldCover classes (real seeds below); "
-        "shortfalls come from the minimum distance between seeds.",
-        s01.table_to_md(placement_rows), "Stratified seeds per land cover class:", s01.table_to_md(class_rows)])
+        "## Class quotas",
+        f"Target class shares pooled over all sets, tempered with the class exponent n = {params['class_exponent']}; "
+        f"per set only its own classes, renormalised. The class that runs out first is taken in full (taken = 100%) "
+        f"and fixes the size of the set. Every class quota is spread over the regions with the region exponent "
+        f"m = {params['region_exponent']} (a full region gives what it has, the rest goes to the others) and within a "
+        f"region over its bursts by their share of the points. LSTM: one series per quota point of the core points. "
+        f"Seeds: ceil(seed point quota / (x * k)) on the center points, with x = {params['pool_factor']}, k = {k}.",
+        s01.table_to_md(quota_rows),
+        "## LSTM dataset",
+        "Drawn at random per burst and class; drawn < quota only where rounding up asked for more series than "
+        "a burst has.",
+        s01.table_to_md(lstm_rows),
+        "## Graph dataset",
+        f"Seeds drawn class by class, rarest class of the set first, with at least min_dist_seeds = "
+        f"{params['min_dist_seeds']} m between any two seeds; found < intended is the shortfall caused by that "
+        f"distance. Small pools: fewer than k_nearest = {k} pool points (counted by the class of their seed).",
+        s01.table_to_md(graph_rows),
+        "### Per region", s01.table_to_md(region_rows)])
+
 
 ##############################################################################
 #============================================================================#
@@ -716,46 +921,50 @@ def training_summary_md(study_areas_gdf, log, k_nearest, density):
 #============================================================================#
 ##############################################################################
 
-def build_train_dataset_per_burst(csv_path, aoi, k_nearest, density, wc_merged_path,
-                                  log, min_dist_seeds, buffer_m, n_seed_points_per_region, n_center_region,
-                                  max_dist, mu_mu_dist, sigma_mu_dist, mu_sigma_dist, sigma_sigma_dist, min_dist_pool, tolerance, max_tries):
+def build_train_dataset_per_burst(csv_path, aoi, quotas, class_order, k_nearest, log, min_dist_seeds, buffer_m,max_dist, mu_mu_dist,
+                                  sigma_mu_dist, mu_sigma_dist, sigma_sigma_dist, min_dist_pool, tolerance, max_tries):
     """
-    Builds the GRAPH table of one burst: overlap with the core and edge margin, number of seeds, seed selection and
-    candidate pools. Only the points of the pools (seeds included) are saved, as <burst>_GRAPH.parquet next to the
-    burst csv; the GSE columns are added later on region level (retrieve_feature_information).
+    Builds the GRAPH table of one burst: overlap with the core and edge margin, the burst's seed and LSTM quotas per
+    class (from the quota table of main), seed selection, LSTM selection and candidate pools. The points of the pools
+    (seeds included) and the LSTM series are saved, as <burst>_GRAPH.parquet next to the burst csv; the GSE columns
+    are added later on region level, for the pool points only (retrieve_feature_information).
 
     Arguments:
         csv_path -- Path, the burst's preprocessed csv
         aoi -- shapely Polygon (EPSG:3035), the region's core
-        k_nearest, density -- see find_n_seed_points
-        wc_merged_path -- str or Path, the region's merged WorldCover file
+        quotas -- polars.DataFrame, the quota table of all bursts (see main, phase 2); the rows of this burst are found
+            by burst_csv == str(csv_path), their columns seeds and lstm give the burst's quotas per class
+        class_order -- list of int, the classes of the region's set from rarest to most common (see select_seed_nodes)
+        k_nearest -- int, maximum number of pool points per seed
         log -- dict, the lists of the markdown log (see main); one entry is appended to log["bursts"]
         min_dist_seeds, buffer_m, max_dist -- see main
         mu_mu_dist, sigma_mu_dist, mu_sigma_dist, sigma_sigma_dist, min_dist_pool, tolerance, max_tries -- see
             find_pool_points
-        n_seed_points_per_region -- int, the region's seed budget
-        n_center_region -- int, the region's in_center points, for the burst's share of the budget
 
     Returns:
-        graph_path -- str, path of the GRAPH file (None if the burst is rejected or gets no seeds)
+        graph_path -- str, path of the GRAPH file (None if the burst is rejected or has nothing to save)
     """
 
     #################################################
     # 1) Load, check point availability and buffer
     #################################################
 
-    # one entry per burst csv for the markdown log, filled in step by step (region = folder name)
+    # one entry per burst csv for the markdown log, filled in step by step (region = folder name); all keys get a
+    # start value, so a rejected burst can be summed up in training_summary_md like any other
     p = Path(csv_path)
-    entry = {"region": p.parent.parent.name, "accepted": False, "n_center": 0, "capacity": 0,
-             "intended": 0, "seeds": 0, "pool points": 0}
+    entry = {"region": p.parent.parent.name, "accepted": False, "n_center": 0, "seeds intended": 0, "lstm intended": 0,
+            "seeds": 0, "pool points": 0, "lstm": 0, "lstm per class": {}, "small pools per class": {}}
     log["bursts"].append(entry)
 
     overrides, date_cols = s02.schema_date_cols(p, s02.EGMS_FLOAT_COLS)
 
-    columns = ["pid","latitude","longitude","easting","northing","incidence_angle","mean_velocity"].append(date_cols)
+    # the columns needed later: s06 reads latitude, longitude, easting, northing, mean_velocity and incidence_angle
+    # (+ seed_pid and the gse columns), s05 the time series (date columns) and ts_class, s04 itself pid, the
+    # coordinates and ts_class
+    columns = ["pid", "latitude", "longitude", "easting", "northing", "incidence_angle", "mean_velocity", "ts_class"] + date_cols
 
     # Load the csv
-    burst = pl.read_csv(csv_path, columns=columns, schema_overrides=overrides)
+    burst = pl.read_csv(csv_path, columns=columns, schema_overrides=overrides | {"ts_class": pl.Int8})
 
     # Burst is now only the points intersecting the core, with the edge flag column
     burst, area_intersected, _ = select_area_and_buffer_burst_edges(burst, aoi, buffer_m=buffer_m)
@@ -764,46 +973,74 @@ def build_train_dataset_per_burst(csv_path, aoi, k_nearest, density, wc_merged_p
         return None
     entry["accepted"] = True
 
-    # only the points outside the edge margin can become seeds, they determine the number of seeds
+    # only the points outside the edge margin can become seeds; a burst without them can still deliver LSTM series
+    # (the LSTM draws from all points of the overlap), so it is not rejected here
     n_center = int(burst["in_center"].sum())
     entry["n_center"] = n_center
-    if n_center == 0:
+
+    #################################################
+    # 2) Look up the burst's seed and LSTM quotas per class
+    #################################################
+
+    # the rows of this burst in the quota table, one per class that occurs in it. The key matches because
+    # count_points_in_aoi stored str() of the same paths (both come from preproc_csvs_for_region) and applied the same
+    # MIN_AREA / MIN_PTS rule as step 1, so every accepted burst has its rows
+    q = quotas.filter(pl.col("burst_csv") == str(csv_path))
+
+    # the two quota columns as dicts, the form select_seed_nodes and select_lstm_series expect
+    seeds_per_class = dict(zip(q["ts_class"].to_list(), q["seeds"].to_list()))    # {int class: int seeds}
+    lstm_per_class  = dict(zip(q["ts_class"].to_list(), q["lstm"].to_list()))     # {int class: int series}
+
+    entry["seeds intended"] = sum(seeds_per_class.values())
+    entry["lstm intended"]  = sum(lstm_per_class.values())
+
+    # nothing to draw in this burst, no GRAPH file
+    if entry["seeds intended"] == 0 and entry["lstm intended"] == 0:
         return None
 
     #################################################
-    # 2) Find the appropriate number of seed points in the burst
+    # 3) Select the seed nodes and the LSTM series
     #################################################
 
-    # The burst's share of the region's seed-eligible points, to spread the region's budget over its bursts
-    share = n_center / n_center_region
-
-    entry["capacity"] = find_n_seed_points(n_center, k_nearest, density)
-    n_seed_points = min(int(n_seed_points_per_region * share),                 # regional budget share
-                    entry["capacity"])                                         # burst capacity
-    entry["intended"] = n_seed_points
-
-    #################################################
-    # 3) Select the actual seed nodes
-    #################################################
-
-    burst = select_seed_nodes(n_seed_points, wc_merged_path, burst, area_intersected,
-                            burst_name=f"{p.parent.parent.name}/{p.parent.name}/{p.stem}",
-                            seed_log=log["seeds"], min_dist_seeds=min_dist_seeds)
+    # for the GNN training: seeds class by class among the in_center points (a burst without seeds gets seed = 0
+    # everywhere, select_candidate_pool then builds no pools)
+    burst = select_seed_nodes(seeds_per_class, class_order, burst,
+                                   burst_name=f"{p.parent.parent.name}/{p.parent.name}/{p.stem}",
+                                   seed_log=log["seeds"], min_dist_seeds=min_dist_seeds)
+    # for the lstm pre-training: series class by class among all points of the overlap
+    burst = select_lstm_series(burst, lstm_per_class)
 
     #################################################
-    # 4) Select the candidate pool around every point
+    # 4) Select the candidate pool around every seed
     #################################################
 
     burst = select_candidate_pool(burst, k_nearest, max_dist, mu_mu_dist, sigma_mu_dist, mu_sigma_dist, sigma_sigma_dist, min_dist_pool, tolerance, max_tries)
 
     #################################################
-    # 5) Save the points of the pools as the burst's GRAPH table
+    # 5) Save the pool points and the LSTM series as the burst's GRAPH table
     #################################################
 
-    # only the points that are in a pool (the seed included) are needed further, the edge flag not anymore
-    graph = burst.filter(pl.col("seed_pid").is_not_null()).drop("in_center")
+    # only the points in a pool (the seed included) or in the LSTM set are needed further, the edge flag not anymore.
+    # s06 is not affected by the LSTM-only rows: load_pools only reads rows whose seed_pid belongs to a pool
+    graph = burst.filter(pl.col("seed_pid").is_not_null() | (pl.col("lstm") == 1)).drop("in_center")
+    # graph.height can't be used for the pool points anymore, since it now also includes the LSTM-only rows,
+    # so the pool rows are counted with a mask
+    in_pool = graph["seed_pid"].is_not_null()
+
     entry["seeds"] = int(graph["seed"].sum())
-    entry["pool points"] = graph.height - entry["seeds"]
+    entry["pool points"] = int(in_pool.sum()) - entry["seeds"]      # pool rows without the seeds themselves
+    entry["lstm"] = int(graph["lstm"].sum())
+    # {int class: int series}
+    entry["lstm per class"] = dict(graph.filter(pl.col("lstm") == 1).group_by("ts_class").len().iter_rows())
+
+    # small pools per class (pools with fewer than k_nearest pool points, counted by the class of their seed):
+    # pool sizes per seed_pid (seed included), the class of every seed keyed like seed_pid (String, see
+    # select_candidate_pool), joined; len - 1 because the seed itself is in its pool
+    sizes    = graph.filter(in_pool).group_by("seed_pid").len()
+    seed_cls = graph.filter(pl.col("seed") == 1).select(pl.col("pid").cast(pl.String).alias("seed_pid"), "ts_class")
+    small    = sizes.join(seed_cls, on="seed_pid").filter(pl.col("len") - 1 < k_nearest)
+    entry["small pools per class"] = dict(small.group_by("ts_class").len().iter_rows())
+
     if graph.height == 0:
         return None
 
@@ -814,16 +1051,17 @@ def build_train_dataset_per_burst(csv_path, aoi, k_nearest, density, wc_merged_p
     return str(graph_path)
 
 
-def build_train_dataset_per_region(row, k_nearest, density, log, min_dist_seeds, buffer_m, max_dist, gse_index,
+def build_train_dataset_per_region(row, quotas, class_order, k_nearest, log, min_dist_seeds, buffer_m, max_dist, gse_index,
                                    mu_mu_dist, sigma_mu_dist, mu_sigma_dist, sigma_sigma_dist, min_dist_pool, tolerance, max_tries):
     """
-    Builds the GRAPH tables of all bursts of one region and samples the GSE embedding at their points. Every burst
-    keeps its own file, so the pids (unique only within a burst) never have to be made unique.
+    Builds the GRAPH tables of all bursts of one region and samples the GSE embedding at their pool points. Every
+    burst keeps its own file, so the pids (unique only within a burst) never have to be made unique.
 
     Arguments:
-        row -- pandas.Series, a region row with region_path, geometry (core), wc_merged_path,
-            n_seed_points_per_region and n_center_region
-        k_nearest, density, log, min_dist_seeds, buffer_m, max_dist -- see build_train_dataset_per_burst
+        row -- pandas.Series, a region row with region_path and geometry (core)
+        quotas -- polars.DataFrame, the quota table of all bursts (see main, phase 2); every burst finds its own rows
+        class_order -- list of int, the classes of the region's set from rarest to most common
+        k_nearest, log, min_dist_seeds, buffer_m, max_dist -- see build_train_dataset_per_burst
         gse_index -- polars.DataFrame, the GSE tile index (see load_gse_index)
         mu_mu_dist, sigma_mu_dist, mu_sigma_dist, sigma_sigma_dist, min_dist_pool, tolerance, max_tries -- see
             find_pool_points
@@ -834,23 +1072,12 @@ def build_train_dataset_per_region(row, k_nearest, density, log, min_dist_seeds,
     # all preprocessed burst csvs of the region (ascending and descending)
     csvs_for_region = preproc_csvs_for_region(row["region_path"])
 
-    ############################################
-    # extract columns that other functions need
-    ############################################
-    wc_merged_path = row["wc_merged_path"]
-    n_seed_points_per_region = row["n_seed_points_per_region"]
-    # The total number of seeds this entire region should have is already computed
-    # Now this has to be spread out over the individual bursts according to their share of the in_center points
-    n_center_region = row["n_center_region"]
-
     # Per csv, the training build is done and collected in a list
-    train_sets_burst = [build_train_dataset_per_burst(csv, row.geometry, k_nearest, density, wc_merged_path,
-                        log, min_dist_seeds, buffer_m, n_seed_points_per_region, n_center_region, max_dist,
-                        mu_mu_dist, sigma_mu_dist, mu_sigma_dist, sigma_sigma_dist, min_dist_pool, tolerance, max_tries
-                        ) for csv in csvs_for_region]
+    train_sets_burst = [build_train_dataset_per_burst(csv, row.geometry, quotas, class_order, k_nearest, log, min_dist_seeds,
+                                      buffer_m, max_dist, mu_mu_dist, sigma_mu_dist, mu_sigma_dist,
+                                      sigma_sigma_dist, min_dist_pool, tolerance, max_tries) for csv in csvs_for_region]
 
-
-    # rejected bursts and bursts without seeds return None, they have no GRAPH file
+    # rejected bursts and bursts without any seed or LSTM quota return None, they have no GRAPH file
     graph_file_list = [g for g in train_sets_burst if g is not None]
 
     # the GSE is sampled on region level, so every tile touching the core is opened only once
@@ -867,42 +1094,47 @@ def build_train_dataset_per_region(row, k_nearest, density, log, min_dist_seeds,
 ##############################################################################
 
 
-def main(k_nearest, density, min_dist_seeds, buffer_m, max_dist,
-         mu_mu_dist, sigma_mu_dist, mu_sigma_dist, sigma_sigma_dist, min_dist_pool, tolerance, max_tries):
+def main(k_nearest, pool_factor, class_exponent, region_exponent, min_dist_seeds, buffer_m, max_dist,
+        mu_mu_dist, sigma_mu_dist, mu_sigma_dist, sigma_sigma_dist, min_dist_pool, tolerance, max_tries):
     """
-    Builds the training dataset for all train, dev and cal regions (val regions only need their GNSS stations):
-    seeds, candidate pools and the GSE embedding per pool point, saved as one GRAPH parquet per burst.
+    Builds the training dataset for all regions of the four sets (train, dev, cal, val): per burst the seeds with their
+    candidate pools (graphs, s06) and the series for the LSTM pre-training (s05), both balanced over the time series
+    classes and the regions, plus the GSE embedding per pool point; saved as one GRAPH parquet per burst. The same
+    procedure for every set, so early stopping, calibration and validation see the same class mix as the training.
     Everything for the markdown log is collected during the run and returned; the log is written at the end (__main__).
 
-    Seeding, step by step, done separately for each set (train, dev, cal):
-        1) Per region: count the seed-eligible points -> n_center_region (count_points_in_aoi). Per burst this is
-           the overlap of the burst's convex hull with the region's core polygon, only for bursts whose overlap
-           has at least MIN_AREA (4 km2) and MIN_PTS (1,000) points, shrunk by buffer_m (the edge margin).
-        2) Per region: the seed budget n_seed_points_per_region, the same for every region of the set, so all
-           regions contribute equally: the seed capacity of an average region of the set
-           (find_n_seed_points of the mean n_center_region, assign_n_seed_points_to_regions).
-        3) Per burst of a region (build_train_dataset_per_burst):
-           a) Overlap: convex hull of the burst points intersected with the core. Bursts below MIN_AREA or
-              MIN_PTS are skipped. All points of the overlap are kept, the candidate pools can draw from all of them.
-           b) Edge margin: points closer than buffer_m to the overlap's edge get in_center = 0. They stay in the
-              table and can be pool points, but never seeds, so every seed has points in all directions.
-           c) Seed count: min(region budget * the burst's share of the region's in_center points,
-              burst capacity = n_center // (4 * k_nearest) * density), with n_center = points with in_center = 1.
-              The factor 4 reserves enough points for every seed's candidate pool. Large regions are capped at
-              the budget, small ones give everything they have; nothing is redistributed.
-           d) Seed selection among the in_center points (select_seed_nodes):
-              - 2/3 of the seeds on a 2 x 2 km grid: every occupied cell gets the same quota, random within the cell;
-              - 1/3 stratified over the WorldCover classes, weight = class size ** 0.5, so small classes get more
-                than their size share;
-              - in both phases every seed keeps min_dist_seeds to all seeds chosen so far. Shortfalls are not
-                redistributed; intended vs real counts per phase and class go to the log.
-              Result: int8 column seed (1 = seed).
-           e) Candidate pools (select_candidate_pool, find_pool_points): around every seed up to k_nearest free points
+    Step by step, in three phases (all sets are counted before any quota, since the class shares are pooled over them):
+        Phase 1, count (count_points_in_aoi): per burst and class the points of the overlap of the burst's convex hull
+           with the region's core (n_core, LSTM candidates) and the ones further than buffer_m from its edge
+           (n_center, seed candidates). Only bursts whose overlap has at least MIN_AREA (4 km2) and MIN_PTS (1,000)
+           points count.
+        Phase 2, quotas, separately for n_core (LSTM) and n_center (seeds):
+           a) pooled target class shares over all sets, p_c = N_c ** n / sum N_k ** n (pooled_class_shares);
+           b) per set the class quotas: the shares renormalised over the set's classes, scaled so the class that runs
+              out first is taken in full (set_class_quotas);
+           c) every class quota spread over the set's regions with weights (region points) ** m, a full region gives
+              what it has and the rest goes to the others (split_with_overflow), then over the region's bursts by their
+              share of the region's points of that class (assign_n_seed_points_to_regions);
+           d) LSTM series = point quota rounded up; seeds = ceil(point quota / (pool_factor * k_nearest))
+              (find_n_seed_points);
+           e) per set the class order for the seeds, rarest first, and per region four lists of 12 numbers in the
+              region table: n_center_class, n_core_class, seed_quota_class, lstm_quota_class (index = class - 1).
+        Phase 3, build, per region (build_train_dataset_per_region) and burst (build_train_dataset_per_burst):
+           a) Overlap and edge margin: the points closer than buffer_m to the overlap's edge get in_center = 0. They
+              stay in the table and can be pool points, but never seeds, so every seed has points in all directions.
+           b) Seeds (select_seed_nodes): class by class, rarest first, at random among the in_center points of the
+              class; every seed keeps min_dist_seeds to all seeds chosen so far. Shortfalls are not redistributed,
+              intended vs found per class go to the log.
+           c) LSTM series (select_lstm_series): per class at random among all points of the overlap.
+           d) Candidate pools (select_candidate_pool, find_pool_points): around every seed up to k_nearest free points
               within max_dist, picked sector by sector at randomly drawn target distances; no point in two pools.
+           e) The pool points and the LSTM series are saved; GSE per pool point (retrieve_feature_information).
 
     Arguments:
         k_nearest -- int, number of pool points per seed
-        density -- float in (0, 1], share of the burst capacity used for seeds
+        pool_factor -- float >= 1, seed-eligible points per seed in units of k_nearest (see find_n_seed_points)
+        class_exponent -- float in [0, 1], n: 0 = all classes the same share, 1 = natural class shares
+        region_exponent -- float in [0, 1], m: 0 = all regions the same share, 1 = by region size
         min_dist_seeds -- float, minimum distance (m) between any two seeds
         buffer_m -- float, edge margin (m) inside the overlap of burst and core without seeds
         max_dist -- float, maximum distance (m) of a pool point from its seed
@@ -910,9 +1142,12 @@ def main(k_nearest, density, min_dist_seeds, buffer_m, max_dist,
             distance distribution and stop rule of the pool points, see find_pool_points
 
     Returns:
-        study_areas_gdf -- geopandas.GeoDataFrame, the region table with the counts, budgets and graph_file_list
-            (also saved to disk)
+        study_areas_gdf -- geopandas.GeoDataFrame, the region table with the per-class counts and quotas and
+            graph_file_list (also saved to disk)
         log -- dict, the lists "bursts", "seeds" and "gse" collected for the markdown log (see training_summary_md)
+        data_dir -- Path, the data folder (.../LOSTInPLACE/data), where __main__ saves s04_params.json
+        quotas -- polars.DataFrame, one row per (burst, class): burst_csv, ts_class, n_center, n_core, location, set,
+            q_n_core, q_n_center, lstm, seeds (for training_summary_md)
     """
 
     # Import the gdf again to have access to all the file paths
@@ -920,35 +1155,92 @@ def main(k_nearest, density, min_dist_seeds, buffer_m, max_dist,
 
     # the GSE tile index is loaded once for all regions
     gse_index = load_gse_index(GSE_YEAR)
-    # list column, it has to exist before the set-wise assignment below
+    # list column, it has to exist before the set-wise assignment in phase 3
     study_areas_gdf["graph_file_list"] = None
     # everything for the markdown log is collected here and written once at the end of the run
     log = {"bursts": [], "seeds": [], "gse": []}
 
-    # minigraphs need to be created for the calibration and dev sets as well
-    for i in [0, 1, 2]:
-        # one set at a time (0 = train, 1 = dev, 2 = cal), so the budget only comes from that set's regions
+    ######################################
+    # Phase 1: count all sets
+    ######################################
+
+    # all four sets (0 = train, 1 = dev, 2 = cal, 3 = val) are sampled the same way
+    sets = [0, 1, 2, 3]
+    # one polars.DataFrame per region
+    parts = []
+
+    # per region the counts per burst and class; location and set are added, the quota functions group by them
+    for row in study_areas_gdf.loc[study_areas_gdf["set"].isin(sets)].itertuples():
+        df = count_points_in_aoi(preproc_csvs_for_region(row.region_path), row.geometry, buffer_m)
+        parts.append(df.with_columns(pl.lit(row.location).alias("location"), pl.lit(row.set).alias("set")))
+    # one row per (burst, class) of all sets: burst_csv, ts_class, n_center, n_core, location, set
+    counts = pl.concat(parts)
+
+    ######################################
+    # Phase 2: compute all quotas
+    ######################################
+
+    # target class shares, one array per count column (12 floats each, adding up to 1):
+    p_core   = pooled_class_shares(counts, "n_core",   class_exponent)     # for the LSTM
+    p_center = pooled_class_shares(counts, "n_center", class_exponent)     # for the seeds
+
+    # point quotas per (burst, class); each call adds one Float64 column to counts:
+    counts = assign_n_seed_points_to_regions(counts, "n_core",   p_core,   region_exponent)  # + q_n_core
+    counts = assign_n_seed_points_to_regions(counts, "n_center", p_center, region_exponent)  # + q_n_center
+
+    # point quotas -> integer numbers (two Int64 columns): the LSTM takes one series per quota point, the seeds divide
+    # the quota by pool_factor * k_nearest
+    quotas = counts.with_columns(
+    pl.col("q_n_core").ceil().cast(pl.Int64).alias("lstm"),          # LSTM series = point quota, rounded up
+    pl.Series("seeds", find_n_seed_points(counts["q_n_center"].to_numpy(), k_nearest, pool_factor)))
+
+    # class order per set, rarest first (for select_seed_nodes). "Rarest" = fewest center points in that set,
+    # because the seeds compete for center points. Classes with 0 center points in the set are left out.
+    class_order = {}                                         # {int set: list of int classes}
+    for s in sets:
+        t = (quotas.filter(pl.col("set") == s).group_by("ts_class").agg(pl.col("n_center").sum())
+            .filter(pl.col("n_center") > 0).sort("n_center"))           # ascending
+        class_order[s] = t["ts_class"].to_list()
+
+    # per-region class lists for the region table (the counts and quotas stay available after the run, e.g. for a
+    # later reweighting to the natural class mix): per region one list of 12 numbers per column, index = class - 1
+    # like class_stats of s03
+    regions = quotas.group_by("location", "ts_class").agg(pl.col("n_center", "n_core", "seeds", "lstm").sum())
+
+    # (column in regions, new column name in the region table)
+    for col, name in [("n_center", "n_center_class"), ("n_core", "n_core_class"),
+                  ("seeds", "seed_quota_class"), ("lstm", "lstm_quota_class")]:
+
+        # step 1: {location: list of 12}, start every region with 12 zeros and fill in its classes
+        lookup = {}
+        for loc, c, value in regions.select("location", "ts_class", col).iter_rows():
+            lookup.setdefault(loc, [0] * len(CLASSES))[c - 1] = int(value)
+
+        # step 2: every row of the region table gets the list of its location (None if not in sets 0-3)
+        study_areas_gdf[name] = study_areas_gdf["location"].map(lambda l: lookup.get(l))
+
+    ######################################
+    # Phase 3: Build all sets
+    ######################################
+
+    # GRAPH files for all four sets: train and dev for the training and early stopping, cal for the calibration,
+    # val for the LOS evaluation
+    for i in [0, 1, 2, 3]:
+        # one set at a time, every region of the set gets the set's class order
         train_mask = study_areas_gdf["set"] == i
 
-        # Counting the seed-eligible points of every region of the set once, reused for the budget and the per burst share
-        study_areas_gdf.loc[train_mask, "n_center_region"] = study_areas_gdf[train_mask].apply(
-                        lambda row: count_points_in_aoi(preproc_csvs_for_region(row["region_path"]), row.geometry, buffer_m), axis=1)
-
-        # Assigning the same seed budget to every region of the set, so all regions contribute equally
-        study_areas_gdf.loc[train_mask, "n_seed_points_per_region"] = assign_n_seed_points_to_regions(study_areas_gdf[train_mask], k_nearest, density)
-
         # building the GRAPH files of every region of the set, their paths go into the region table
-        study_areas_gdf.loc[train_mask, "graph_file_list"] = study_areas_gdf.loc[train_mask].apply(build_train_dataset_per_region, axis=1, k_nearest=k_nearest, density=density,
-                    log=log, min_dist_seeds=min_dist_seeds, buffer_m=buffer_m, max_dist=max_dist, gse_index=gse_index,
+        study_areas_gdf.loc[train_mask, "graph_file_list"] = study_areas_gdf.loc[train_mask].apply(build_train_dataset_per_region, axis=1, k_nearest=k_nearest,
+                    quotas=quotas, class_order= class_order[i], log=log, min_dist_seeds=min_dist_seeds, buffer_m=buffer_m, max_dist=max_dist, gse_index=gse_index,
                     mu_mu_dist=mu_mu_dist, sigma_mu_dist=sigma_mu_dist, mu_sigma_dist=mu_sigma_dist, sigma_sigma_dist=sigma_sigma_dist,
                     min_dist_pool=min_dist_pool, tolerance=tolerance, max_tries=max_tries)
 
     s01.study_areas_io("write", study_areas_gdf, Path(__file__).parent / "../../assets/study_areas_gdf")
 
-    # Saving the parameterization of the graph generation for inclusion in the training report.
+    # the data folder, __main__ saves the parameters of the run there (s04_params.json, read by the training report)
     data_dir = Path(study_areas_gdf["region_path"].dropna().iloc[0]).parents[1]   # .../LOSTInPLACE/data
 
-    return study_areas_gdf, log, data_dir
+    return study_areas_gdf, log, data_dir, quotas
 
 
 if __name__ == '__main__':
@@ -957,8 +1249,12 @@ if __name__ == '__main__':
 
     parser.add_argument("--k-nearest", dest="k_nearest", type=int, required=True,
                         help="number of pool points per seed")
-    parser.add_argument("--density", dest="density", type=float, required=True,
-                        help="share (0, 1] of the burst capacity that is used for seeds")
+    parser.add_argument("--pool-factor", dest="pool_factor", type=float, default=2.0,
+                        help="x >= 1, seeds = ceil(seed point quota / (x * k_nearest))")
+    parser.add_argument("--class-exponent", dest="class_exponent", type=float, required=True,
+                        help="n in [0, 1], 0 = all classes equal, 1 = natural class shares")
+    parser.add_argument("--region-exponent", dest="region_exponent", type=float, required=True,
+                        help="m in [0, 1], 0 = all regions equal, 1 = by region size")
     parser.add_argument("--min-dist-seeds", dest="min_dist_seeds", type=float, default=50.0,
                         help="minimum distance (m) between any two seeds")
     parser.add_argument("--buffer-m", dest="buffer_m", type=float, default=2000.0,
@@ -980,23 +1276,27 @@ if __name__ == '__main__':
     parser.add_argument("--tolerance", dest="tolerance", type=float, required=True,
                         help="a pool point is only taken if its distance to the seed is within this many metres of the drawn target distance")
     parser.add_argument("--max-tries", dest="max_tries", type=int, required=True,
-                        help="rounds over all sectors in a row without a picked point after which the pool is closed")
+                        help="draws per sector and round in find_pool_points before the next sector is visited; a pool is closed after a whole round without a pick")
 
     args = parser.parse_args()
 
-    # Make sure density has the right value range
-    if not 0 < args.density <= 1:
-        parser.error("--density must be in (0, 1]")
+    # Make sure the arguments have the right value range
+    if args.pool_factor < 1:
+        parser.error("--pool-factor must be >= 1")
+    if not 0 <= args.class_exponent <= 1:
+        parser.error("--class-exponent must be in [0, 1]")
+    if not 0 <= args.region_exponent <= 1:
+        parser.error("--region-exponent must be in [0, 1]")
 
     start = datetime.now()
-    study_areas_gdf, log, data_dir = main(args.k_nearest, args.density, args.min_dist_seeds, args.buffer_m, args.max_dist,
-                                args.mu_mu_dist, args.sigma_mu_dist, args.mu_sigma_dist, args.sigma_sigma_dist,
-                                args.min_dist_pool, args.tolerance, args.max_tries)
+    study_areas_gdf, log, data_dir, quotas = main(args.k_nearest, args.pool_factor, args.class_exponent,
+                                        args.region_exponent, args.min_dist_seeds, args.buffer_m, args.max_dist,
+                                        args.mu_mu_dist, args.sigma_mu_dist, args.mu_sigma_dist, args.sigma_sigma_dist,
+                                        args.min_dist_pool, args.tolerance, args.max_tries)
 
-    with open(data_dir / "s05_params.json", "w") as f:
+    with open(data_dir / "s04_params.json", "w") as f:
             json.dump({**vars(args), "created": start.isoformat()}, f, indent=2)
-            
+
     # the markdown log of the run, written only if the run got this far
     s01.write_md_log("s04_build_training_dataset", start, vars(args),
-                     body=training_summary_md(study_areas_gdf, log, args.k_nearest, args.density))
-
+                     body=training_summary_md(study_areas_gdf, quotas, log, vars(args)))
