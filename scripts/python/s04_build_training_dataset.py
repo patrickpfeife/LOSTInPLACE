@@ -17,6 +17,7 @@ import json
 
 import s01_download_data as s01
 import s02_preprocessing as s02
+import xx_plotting as xx
 
 from pathlib import Path
 from datetime import datetime
@@ -793,8 +794,9 @@ def tiles_for_core(core, gse_index):
 
 def training_summary_md(study_areas_gdf, quotas, log, params):
     """
-    Builds the s04 part of the markdown log: what was planned (class quotas per set) and what was drawn (LSTM series,
-    seeds and pools), per set, per class and per region.
+    Builds the s04 part of the markdown log. Main part: a summary per set and four figures (class mix, seeds found
+    vs intended, region contribution, pool sizes). Appendix: the detail tables (class quotas, graphs per class,
+    per region).
 
     Arguments:
         study_areas_gdf -- geopandas.GeoDataFrame, the region table after main
@@ -804,7 +806,8 @@ def training_summary_md(study_areas_gdf, quotas, log, params):
         params -- dict, the arguments of the run (vars(args))
 
     Returns:
-        body -- str, markdown
+        body -- str, markdown with figure markers
+        figures -- dict {name: matplotlib Figure}, for s01.write_md_log
     """
     set_names = {0: "train", 1: "dev", 2: "cal", 3: "val"}
     regions = study_areas_gdf.loc[study_areas_gdf["set"].isin(set_names)]
@@ -817,12 +820,19 @@ def training_summary_md(study_areas_gdf, quotas, log, params):
     def class_name(c):
         return f"{c} {TS_CLASSES[c]}"
 
-    # the per burst entries summed up per region
+    def shares(a):
+        return a / a.sum() if a.sum() else a.astype(float)
+
+    #################################################
+    # collect: the log entries summed up per region and per set and class
+    #################################################
+
     keys = ["bursts", "accepted", "lstm", "seeds", "pool points", "without GSE"]
     per_region = {l: dict.fromkeys(keys, 0) for l in regions["location"]}
-    # and per set and class (index = class - 1)
+    # per set and class (index = class - 1)
     per_class = {s: {key: np.zeros(len(CLASSES), dtype=np.int64)
                      for key in ["lstm drawn", "seeds intended", "seeds found", "small pools"]} for s in set_names}
+    pool_sizes = {s: [] for s in set_names}
 
     for e in log["bursts"]:
         r, s = per_region[e["region"]], region_set[e["region"]]
@@ -833,6 +843,7 @@ def training_summary_md(study_areas_gdf, quotas, log, params):
             per_class[s]["lstm drawn"][c - 1] += n
         for c, n in e["small pools per class"].items():
             per_class[s]["small pools"][c - 1] += n
+        pool_sizes[s] += e["pool sizes"]
     for e in log["seeds"]:
         s = region_set[e["burst"].split("/")[0]]
         for c, (n_int, n_found) in e["per class"].items():
@@ -845,21 +856,65 @@ def training_summary_md(study_areas_gdf, quotas, log, params):
     planned = quotas.group_by("set", "ts_class").agg(
         pl.col("n_core", "q_n_core", "lstm", "n_center", "q_n_center", "seeds").sum())
     planned = {(r["set"], r["ts_class"]): r for r in planned.iter_rows(named=True)}
+    # core points per region, to sort the regions by size
+    region_core = dict(quotas.group_by("location").agg(pl.col("n_core").sum()).iter_rows())
 
-    set_rows, quota_rows, lstm_rows, graph_rows, region_rows = [], [], [], [], []
+    #################################################
+    # main part: summary table and the four figures
+    #################################################
 
-    for s, name in set_names.items():
+    set_rows, lstm_short = [], []
+    mix, contrib, found_share = {}, {}, np.full((len(set_names), len(CLASSES)), np.nan)
+
+    for i, (s, name) in enumerate(set_names.items()):
         q = regions.loc[regions["set"] == s]
         rs = [per_region[l] for l in q["location"]]
+        pc = per_class[s]
         seeds, pool = sum(r["seeds"] for r in rs), sum(r["pool points"] for r in rs)
+        n_int = int(pc["seeds intended"].sum())
         set_rows.append({"set": name, "regions": len(q),
-                         "bursts accepted": f"{sum(r['accepted'] for r in rs)} of {sum(r['bursts'] for r in rs)}",
-                         "GRAPH files": int(sum(len(g or []) for g in q["graph_file_list"])),
+                         "bursts accepted": f"{sum(r['accepted'] for r in rs)} / {sum(r['bursts'] for r in rs)}",
                          "LSTM series": f"{sum(r['lstm'] for r in rs):,}",
-                         "seeds (= graphs)": f"{seeds:,}", "pool points": f"{pool:,}",
-                         "mean pool size": round(pool / seeds, 1) if seeds else "",
-                         "points without GSE": sum(r["without GSE"] for r in rs)})
+                         "graphs found / intended": f"{seeds:,} / {n_int:,} ({pct(seeds, n_int)})",
+                         "mean pool size": round(pool / seeds, 1) if seeds else ""})
 
+        # LSTM drawn below its quota (only from rounding up), listed in one sentence
+        lstm_quota = np.array([planned.get((s, int(c)), {}).get("lstm", 0) for c in CLASSES])
+        lstm_short += [f"{name} class {c}" for c, d, qu in zip(CLASSES, pc["lstm drawn"], lstm_quota) if d < qu]
+
+        # figure 1: available core points, LSTM series and graphs per class, as shares of the set
+        n_core = np.array([planned.get((s, int(c)), {}).get("n_core", 0) for c in CLASSES])
+        mix[name] = {"available": shares(n_core), "LSTM": shares(pc["lstm drawn"]),
+                     "graphs": shares(pc["seeds found"])}
+
+        # figure 2: found / intended per class (NaN where nothing was intended)
+        has = pc["seeds intended"] > 0
+        found_share[i, has] = pc["seeds found"][has] / pc["seeds intended"][has]
+
+        # figure 3: every region's share of the set's LSTM series and graphs, largest region on top
+        locs = sorted(q["location"], key=lambda l: -region_core.get(l, 0))
+        lstm_r = np.array([per_region[l]["lstm"] for l in locs])
+        seeds_r = np.array([per_region[l]["seeds"] for l in locs])
+        contrib[name] = {"regions": locs, "LSTM": shares(lstm_r), "graphs": shares(seeds_r)}
+
+    figures = {"class_mix": xx.plot_class_mix(mix, TS_CLASSES),
+               "seed_shortfall": xx.plot_seed_shortfall(found_share, list(set_names.values()), TS_CLASSES),
+               "region_contribution": xx.plot_region_contribution(contrib),
+               "pool_sizes": xx.plot_pool_sizes({set_names[s]: np.array(v) for s, v in pool_sizes.items()}, k)}
+
+    n_without_gse = sum(r["without GSE"] for r in per_region.values())
+    notes = ["LSTM series drawn = quota in every set and class." if not lstm_short
+             else f"LSTM series drawn below the quota (rounding): {', '.join(lstm_short)}."]
+    if n_without_gse:
+        notes.append(f"Pool points without GSE: {n_without_gse:,}.")
+
+    #################################################
+    # appendix: the detail tables
+    #################################################
+
+    quota_rows, graph_rows, region_rows = [], [], []
+
+    for s, name in set_names.items():
         pc = per_class[s]
         for c in CLASSES:
             c = int(c)
@@ -872,10 +927,6 @@ def training_summary_md(study_areas_gdf, quotas, log, params):
                                    "seed point quota": f"{round(p['q_n_center']):,}",
                                    "center taken": pct(p["q_n_center"], p["n_center"]),
                                    "seeds intended": f"{p['seeds']:,}"})
-                if p["lstm"]:
-                    drawn = int(pc["lstm drawn"][c - 1])
-                    lstm_rows.append({"set": name, "class": class_name(c), "quota": f"{p['lstm']:,}",
-                                      "drawn": f"{drawn:,}", "drawn / quota": pct(drawn, p["lstm"])})
             n_int, n_found = int(pc["seeds intended"][c - 1]), int(pc["seeds found"][c - 1])
             if n_int:
                 small = int(pc["small pools"][c - 1])
@@ -893,26 +944,31 @@ def training_summary_md(study_areas_gdf, quotas, log, params):
     # sorted by set, then by number of seeds
     region_rows.sort(key=lambda r: (list(set_names.values()).index(r["set"]), -int(r["seeds"].replace(",", ""))))
 
-    return "\n\n".join([
-        "## Summary", s01.table_to_md(set_rows),
-        "## Class quotas",
-        f"Target class shares pooled over all sets, tempered with the class exponent n = {params['class_exponent']}; "
-        f"per set only its own classes, renormalised. The class that runs out first is taken in full (taken = 100%) "
-        f"and fixes the size of the set. Every class quota is spread over the regions with the region exponent "
-        f"m = {params['region_exponent']} (a full region gives what it has, the rest goes to the others) and within a "
-        f"region over its bursts by their share of the points. LSTM: one series per quota point of the core points. "
-        f"Seeds: ceil(seed point quota / (x * k)) on the center points, with x = {params['pool_factor']}, k = {k}.",
+    body = "\n\n".join([
+        "## Summary", s01.table_to_md(set_rows), " ".join(notes),
+        "## Class mix",
+        f"Share of every class in the available core points, the LSTM series and the graphs (seeds found). Class "
+        f"exponent n = {params['class_exponent']}: 1 keeps the available mix, 0 gives all classes the same share.",
+        s01.figure_marker("class_mix"),
+        "## Seeds found / intended",
+        f"Shortfalls come from min_dist_seeds = {params['min_dist_seeds']} m; the classes pick rarest first.",
+        s01.figure_marker("seed_shortfall"),
+        "## Region contribution",
+        f"Share of every region in its set; dotted line = equal share. Region exponent m = "
+        f"{params['region_exponent']}: 1 by region size, 0 the same for all regions.",
+        s01.figure_marker("region_contribution"),
+        "## Pool sizes",
+        f"Pool points per seed (seed not counted); dotted line = k_nearest = {k}.",
+        s01.figure_marker("pool_sizes"),
+        "## Appendix",
+        "### Class quotas",
+        f"Seeds = ceil(seed point quota / (pool_factor * k_nearest)), pool_factor = {params['pool_factor']}. "
+        f"Taken = quota / available; the class at 100% limited the size of the set.",
         s01.table_to_md(quota_rows),
-        "## LSTM dataset",
-        "Drawn at random per burst and class; drawn < quota only where rounding up asked for more series than "
-        "a burst has.",
-        s01.table_to_md(lstm_rows),
-        "## Graph dataset",
-        f"Seeds drawn class by class, rarest class of the set first, with at least min_dist_seeds = "
-        f"{params['min_dist_seeds']} m between any two seeds; found < intended is the shortfall caused by that "
-        f"distance. Small pools: fewer than k_nearest = {k} pool points (counted by the class of their seed).",
-        s01.table_to_md(graph_rows),
+        "### Graphs per class", s01.table_to_md(graph_rows),
         "### Per region", s01.table_to_md(region_rows)])
+
+    return body, figures
 
 
 ##############################################################################
@@ -953,7 +1009,8 @@ def build_train_dataset_per_burst(csv_path, aoi, quotas, class_order, k_nearest,
     # start value, so a rejected burst can be summed up in training_summary_md like any other
     p = Path(csv_path)
     entry = {"region": p.parent.parent.name, "accepted": False, "n_center": 0, "seeds intended": 0, "lstm intended": 0,
-            "seeds": 0, "pool points": 0, "lstm": 0, "lstm per class": {}, "small pools per class": {}}
+            "seeds": 0, "pool points": 0, "lstm": 0, "lstm per class": {}, "small pools per class": {},
+            "pool sizes": []}
     log["bursts"].append(entry)
 
     overrides, date_cols = s02.schema_date_cols(p, s02.EGMS_FLOAT_COLS)
@@ -1040,6 +1097,8 @@ def build_train_dataset_per_burst(csv_path, aoi, quotas, class_order, k_nearest,
     seed_cls = graph.filter(pl.col("seed") == 1).select(pl.col("pid").cast(pl.String).alias("seed_pid"), "ts_class")
     small    = sizes.join(seed_cls, on="seed_pid").filter(pl.col("len") - 1 < k_nearest)
     entry["small pools per class"] = dict(small.group_by("ts_class").len().iter_rows())
+    # pool points per seed (the seed not counted), for the pool size figure of the report
+    entry["pool sizes"] = (sizes["len"] - 1).to_list()
 
     if graph.height == 0:
         return None
@@ -1298,5 +1357,5 @@ if __name__ == '__main__':
             json.dump({**vars(args), "created": start.isoformat()}, f, indent=2)
 
     # the markdown log of the run, written only if the run got this far
-    s01.write_md_log("s04_build_training_dataset", start, vars(args),
-                     body=training_summary_md(study_areas_gdf, quotas, log, vars(args)))
+    body, figures = training_summary_md(study_areas_gdf, quotas, log, vars(args))
+    s01.write_md_log("s04_build_training_dataset", start, vars(args), body=body, figures=figures)

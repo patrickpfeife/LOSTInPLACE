@@ -738,6 +738,161 @@ def plot_class_series(samples, class_names, seasonal=(3, 4, 8), n_examples=3, ma
 
 
 #============================================================#
+# Training dataset (s04)
+#============================================================#
+
+# the three compositions of the class mix figure: the natural mix as neutral reference, the two samples in slots 1 and 2
+COLOR_AVAILABLE = INK_MUTED      # neutral gray -- what the set has
+COLOR_LSTM = "#2a78d6"           # slot 1 blue  -- LSTM series
+COLOR_GRAPHS = "#eb6834"         # slot 2 orange -- graphs (seeds)
+
+
+def plot_class_mix(mix, class_names):
+    """
+    The class composition per set: for every class its share of the available core points, of the LSTM series and
+    of the graphs (seeds found), one panel per set with the classes on a shared y-axis. Shows how far the balancing
+    flattens the natural mix and whether the graphs follow the LSTM mix.
+
+    Arguments:
+        mix -- dict {set name: dict {"available", "LSTM", "graphs": ndarray (n_classes,) of shares}}
+        class_names -- dict {class number: name}, in class order (e.g. s03.TS_CLASSES)
+
+    Returns:
+        fig -- matplotlib.figure.Figure, not saved here since s01.write_md_log saves the figures it gets
+    """
+    n = len(class_names)
+    y = np.arange(n)
+    fig, axes = plt.subplots(1, len(mix), figsize=(3.2 * len(mix) + 2.5, 0.35 * n + 1.5), sharey=True, sharex=True)
+    axes = np.atleast_1d(axes)
+
+    for ax, (set_name, shares) in zip(axes, mix.items()):
+        # thin guide line per class, then one marker per composition
+        ax.hlines(y, 0, np.max(np.vstack(list(shares.values())), axis=0), color=COLOR_COVERAGE_EDGE, lw=0.8, zorder=1)
+        # the three markers of a class slightly apart vertically, so equal values don't hide each other
+        for (label, color, marker, dy) in [("available", COLOR_AVAILABLE, "o", -0.22), ("LSTM", COLOR_LSTM, "D", 0),
+                                           ("graphs", COLOR_GRAPHS, "s", 0.22)]:
+            ax.scatter(shares[label] * 100, y + dy, s=36, color=color, marker=marker, label=label, zorder=2,
+                       edgecolors="white", linewidths=0.8)
+        ax.set_title(set_name, loc="left", fontsize=10)
+        ax.set_xlabel("share of the set (%)")
+        ax.grid(axis="x", color=COLOR_COVERAGE_FILL, lw=0.8)
+        ax.set_axisbelow(True)
+        ax.spines[["top", "right"]].set_visible(False)
+
+    axes[0].set_yticks(y, [f"{c}) {name}" for c, name in class_names.items()])
+    axes[0].invert_yaxis()                                  # class 1 on top
+    axes[-1].legend(loc="lower right", frameon=False, fontsize=8)
+    fig.tight_layout()
+
+    return fig
+
+
+def plot_seed_shortfall(found_share, set_names, class_names):
+    """
+    Seeds found / intended per set and class as a coloured table, the value written in every cell. Cells without
+    intended seeds stay empty.
+
+    Arguments:
+        found_share -- ndarray (n_sets, n_classes), found / intended (NaN where nothing was intended)
+        set_names -- list of str, one per row
+        class_names -- dict {class number: name}, in class order (e.g. s03.TS_CLASSES)
+
+    Returns:
+        fig -- matplotlib.figure.Figure, not saved here since s01.write_md_log saves the figures it gets
+    """
+    n_rows, n_cols = found_share.shape
+    fig, ax = plt.subplots(figsize=(12, 1.8 + 0.4 * n_rows))
+    im = ax.imshow(np.ma.masked_invalid(found_share), cmap="Blues", vmin=0, vmax=1, aspect="auto")
+    # cells without intended seeds show the light background, not the colour of 0 %
+    ax.set_facecolor(COLOR_COVERAGE_FILL)
+
+    # the share as text in every cell with intended seeds, white on the dark cells
+    for i in range(n_rows):
+        for j in range(n_cols):
+            if np.isfinite(found_share[i, j]):
+                ax.text(j, i, f"{found_share[i, j]:.0%}", ha="center", va="center", fontsize=8,
+                        color="white" if found_share[i, j] > 0.5 else "black")
+
+    ax.xaxis.tick_top()
+    ax.set_xticks(range(n_cols), [f"{c}) {name}" for c, name in class_names.items()], rotation=30, ha="left")
+    ax.set_yticks(range(n_rows), set_names)
+    ax.tick_params(length=0)
+    fig.colorbar(im, ax=ax, fraction=0.02, pad=0.01, label="seeds found / intended")
+    fig.tight_layout()
+
+    return fig
+
+
+def plot_region_contribution(contrib):
+    """
+    Every region's share of its set's LSTM series and graphs, one panel per set, the regions sorted by their number
+    of core points (largest on top). The dotted line marks the equal share 1 / (regions of the set).
+
+    Arguments:
+        contrib -- dict {set name: dict {"regions": list of str, "LSTM": ndarray, "graphs": ndarray of shares}},
+            regions already sorted
+
+    Returns:
+        fig -- matplotlib.figure.Figure, not saved here since s01.write_md_log saves the figures it gets
+    """
+    heights = [len(c["regions"]) for c in contrib.values()]
+    fig, axes = plt.subplots(len(contrib), 1, figsize=(8, 0.28 * sum(heights) + 1.2 * len(contrib)),
+                             gridspec_kw={"height_ratios": heights}, sharex=True)
+    axes = np.atleast_1d(axes)
+    bar = 0.38
+
+    for ax, (set_name, c) in zip(axes, contrib.items()):
+        y = np.arange(len(c["regions"]))
+        ax.barh(y - bar / 2, c["LSTM"] * 100, height=bar, color=COLOR_LSTM, label="LSTM series")
+        ax.barh(y + bar / 2, c["graphs"] * 100, height=bar, color=COLOR_GRAPHS, label="graphs")
+        ax.axvline(100 / len(y), color=INK_MUTED, ls=":", lw=1)
+        ax.set_yticks(y, c["regions"], fontsize=8)
+        ax.invert_yaxis()
+        ax.set_title(set_name, loc="left", fontsize=10)
+        ax.grid(axis="x", color=COLOR_COVERAGE_FILL, lw=0.8)
+        ax.set_axisbelow(True)
+        ax.spines[["top", "right"]].set_visible(False)
+
+    axes[0].legend(loc="lower right", frameon=False, fontsize=8)
+    axes[-1].set_xlabel("share of the set (%)")
+    fig.tight_layout()
+
+    return fig
+
+
+def plot_pool_sizes(sizes, k_nearest):
+    """
+    Distribution of the pool sizes (pool points per seed, the seed not counted) per set, as share of the set's pools,
+    with k_nearest marked. Pools left of the line are smaller than intended.
+
+    Arguments:
+        sizes -- dict {set name: ndarray of int, one pool size per seed}
+        k_nearest -- int, the intended pool size
+
+    Returns:
+        fig -- matplotlib.figure.Figure, not saved here since s01.write_md_log saves the figures it gets
+    """
+    fig, axes = plt.subplots(1, len(sizes), figsize=(3.2 * len(sizes), 3), sharex=True, sharey=True)
+    axes = np.atleast_1d(axes)
+    bins = np.arange(k_nearest + 2) - 0.5                   # one bin per size 0 ... k_nearest
+
+    for ax, (set_name, s) in zip(axes, sizes.items()):
+        if len(s):
+            ax.hist(s, bins=bins, weights=np.full(len(s), 100 / len(s)), color=COLOR_GRAPHS,
+                    edgecolor="white", linewidth=0.5)
+        ax.axvline(k_nearest, color=INK_MUTED, ls=":", lw=1)
+        ax.set_title(f"{set_name}  (mean {np.mean(s):.1f})" if len(s) else set_name, loc="left", fontsize=10)
+        ax.set_xlabel("pool points per seed")
+        ax.spines[["top", "right"]].set_visible(False)
+
+    axes[0].set_ylabel("share of the pools (%)")
+    fig.tight_layout()
+
+    return fig
+
+
+
+#============================================================#
 # Main
 #============================================================#
 
